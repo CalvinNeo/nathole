@@ -18,6 +18,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 
 import nat4_demo as n
 import nat4_rudp as rudp
@@ -518,7 +519,21 @@ def main(argv=None):
             asyncio.run(run_tunnel(endpoint, remote, session, args.id, other, is_server,
                                    secret, context, target, listen, on_ready=ready, rate=args.rate_kib * 1024))
 
-        result = n.run_peer(cfg, on_connected=connected)
+        def start_nat_report(probes):
+            def report():
+                try:
+                    value = n.nat_behavior(cfg.server, probes)
+                except (OSError, ValueError):
+                    n.log("[{}] NAT mapping=unknown filtering=unknown type=unknown".format(args.id))
+                    return
+                n.log("[{}] NAT mapping={} filtering={} type={} samples=[{}]".format(
+                    args.id, value["mapping"], value["filtering"], value["type"],
+                    ",".join(n.addr_text(sample) for sample in value["samples"])))
+
+            # Classify the local NAT in the background so pairing is not delayed.
+            threading.Thread(target=report, name="nat-probe", daemon=True).start()
+
+        result = n.run_peer(cfg, on_connected=connected, on_probes=start_nat_report)
         return 0 if result.connected else 2
     except KeyboardInterrupt:
         return 130

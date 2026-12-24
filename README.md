@@ -5,6 +5,8 @@ for supervised peers, automatic reconnection, and the JSON control interface.
 
 **WebDAV / TCP 持续转发：** 部署见 [TUNNEL.md](TUNNEL.md)。使用 `nat4_tunnel.py serve/connect`，支持保活、可靠传输、双向 TLS 和并发 TCP 连接；需要项目根目录中的三个程序文件。下文介绍可独立运行的单文件打洞实验。
 
+**NAT 类型判定：** `nat4_demo.py natprobe --server 203.0.113.10:40000` 通过协调器的三个 UDP 探测端点判断本机 NAT 的映射和过滤行为，输出 `mapping=stable|sequential|irregular|multi-ip`、`filtering=full-cone|address-restricted-or-full-cone|port-restricted|unknown` 和 `type=NAT1|NAT1/NAT2|NAT3|NAT4|unknown`。`nat4_tunnel.py serve/connect` 启动时也会在后台判定一次，并打印一行 `[<id>] NAT mapping=... filtering=... type=...`。过滤判定需要协调器支持 `N4 FILTER`（本版本起）；协调器可用 `--filter-ip` 指定第二个公网 IP，用来区分 full cone 和 address-restricted。三个探测端点在同一公网 IP 时，`stable` 只能说明目的端口不同不换映射，排除不了仅依赖目的 IP 的映射；用 `--probes` 指定跨公网 IP 的端点可以补上这一点。
+
 **打洞实验只需要 `nat4_demo.py` 一个文件和 Python 3.8+，全部使用标准库。** 不需要 pip、虚拟环境或第三方包。服务器、客户端、本机 NAT 模拟器都在这个文件里。隧道所需的另外两个模块也只使用标准库；生成配对凭据时需要电脑上的 OpenSSL 命令。
 
 程序和测试文件均位于项目根目录，以下命令从该目录执行。NAS / Linux 使用 `python3`；Windows 使用已安装的 `python`。单文件 `peer` 模式验证 UDP 通路及数据回包后退出；持续转发使用 `nat4_tunnel.py`。

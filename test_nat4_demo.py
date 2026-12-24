@@ -246,6 +246,66 @@ class LabTests(unittest.TestCase):
         self.assertFalse(result.a.connected or result.b.connected)
 
 
+class NatBehaviorTests(unittest.TestCase):
+    def test_classify_mapping_labels(self):
+        same = "203.0.113.5"
+        self.assertEqual(n.classify_mapping([(same, 4000), (same, 4000), (same, 4000)]), "stable")
+        self.assertEqual(n.classify_mapping([(same, 4000), (same, 4001), (same, 4002)]), "sequential")
+        self.assertEqual(n.classify_mapping([(same, 4000), (same, 4005), (same, 4003)]), "irregular")
+        self.assertEqual(n.classify_mapping([(same, 4000), ("203.0.113.6", 4000), (same, 4000)]), "multi-ip")
+        self.assertEqual(n.classify_mapping([]), "unknown")
+
+    def test_loopback_reports_stable_mapping_and_other_port_probes(self):
+        with n.Server(("127.0.0.1", 0)) as server:
+            value = n.nat_behavior(server.address, server.probes)
+        self.assertEqual(value["mapping"], "stable")
+        self.assertEqual(len(value["samples"]), 3)
+        self.assertEqual(value["filtering"], "address-restricted-or-full-cone")
+        self.assertEqual(value["type"], "NAT1/NAT2")
+
+    def test_second_address_probe_identifies_full_cone(self):
+        try:
+            server = n.Server(("127.0.0.1", 0), n.ServerConfig(filter_ip="127.0.0.2"))
+        except OSError as error:
+            self.skipTest("second loopback address is unavailable: {}".format(error))
+        with server:
+            value = n.nat_behavior(server.address, server.probes)
+        self.assertEqual(value["filtering"], "full-cone")
+        self.assertEqual(value["type"], "NAT1")
+
+    def test_observer_without_filter_support_is_unknown(self):
+        socks = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(3)]
+        stop = threading.Event()
+
+        def serve(sock):
+            sock.settimeout(0.2)
+            while not stop.is_set():
+                try:
+                    data, source = sock.recvfrom(2048)
+                except socket.timeout:
+                    continue
+                except OSError:
+                    return
+                f = data.decode("ascii", "replace").split()
+                if len(f) == 3 and f[:2] == ["N4", "WHO"]:
+                    sock.sendto("N4 SEEN {} {}".format(f[2], n.addr_text(source)).encode("ascii"), source)
+
+        try:
+            for sock in socks:
+                sock.bind(("127.0.0.1", 0))
+            threads = [threading.Thread(target=serve, args=(sock,), daemon=True) for sock in socks]
+            for thread in threads:
+                thread.start()
+            value = n.nat_behavior(("127.0.0.1", 40000), [sock.getsockname() for sock in socks], timeout=1.0)
+        finally:
+            stop.set()
+            for sock in socks:
+                sock.close()
+        self.assertEqual(value["mapping"], "stable")
+        self.assertEqual(value["filtering"], "unknown")
+        self.assertEqual(value["type"], "unknown")
+
+
 class ProcessTests(unittest.TestCase):
     def test_three_independent_python_processes(self):
         process_pair(PYTHON, PYTHON, PYTHON)
