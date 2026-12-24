@@ -220,6 +220,104 @@ def probe(endpoint, server):
     raise TimeoutError("UDP probe timed out at {}; check UDP ports/firewall".format(addr_text(server)))
 
 
+def classify_mapping(samples):
+    """Describe how the NAT maps one internal socket across three observers."""
+    if len(samples) != 3:
+        return "unknown"
+    if len({sample[0] for sample in samples}) != 1:
+        return "multi-ip"
+    p0, p1, p2 = (sample[1] for sample in samples)
+    if p0 == p1 == p2:
+        return "stable"
+    d1, d2 = p1 - p0, p2 - p1
+    if d1 == d2 and 0 < abs(d1) <= 64:
+        return "sequential"
+    return "irregular"
+
+
+def filter_probe(server, timeout=3.0):
+    """Ask one observer to probe this socket's mapping from uncontacted sources.
+
+    Returns the observed mapping and whether probes arrived from another port
+    of the same address and from a different address. An observer that predates
+    this request never acknowledges it, so the mapping stays None.
+    """
+    endpoint = Endpoint()
+    try:
+        nonce = secrets.token_hex(16)
+        request = "N4 FILTER " + nonce
+        ack_prefix = "N4 FILTER-ACK " + nonce + " "
+        probe_prefix = "N4 FILTER-PROBE " + nonce
+        deadline, next_send = time.monotonic() + timeout, 0.0
+        mapping, foreign, other_port, other_ip = None, False, False, False
+        with selectors.DefaultSelector() as selector:
+            selector.register(endpoint.sock, selectors.EVENT_READ)
+            while time.monotonic() < deadline and not (other_port and (other_ip or not foreign)):
+                now = time.monotonic()
+                if now >= next_send:
+                    endpoint.send(request, server)
+                    next_send = now + 0.2
+                selector.select(max(0, min(next_send, deadline) - time.monotonic()))
+                item = endpoint.recv()
+                if not item:
+                    continue
+                text, source = item
+                if source == server and text.startswith(ack_prefix):
+                    fields = text.split()
+                    mapping = address(fields[3])
+                    foreign = len(fields) > 4 and fields[4] == "foreign"
+                elif mapping is not None and text.startswith(probe_prefix):
+                    if source[0] != server[0]:
+                        other_ip = True
+                    elif source != server:
+                        other_port = True
+        return mapping, other_port, other_ip
+    except (OSError, ValueError):
+        return None, False, False
+    finally:
+        endpoint.close()
+
+
+def nat_behavior(server, probes=None, timeout=3.0):
+    """Classify this host's NAT mapping and filtering through one coordinator.
+
+    Mapping comes from the three observers. Filtering needs an observer that
+    answers N4 FILTER; without one the result stays unknown. A stable mapping
+    only proves that the port is kept for different destination ports on the
+    coordinator address; use probes on several public addresses to rule out
+    address-dependent mapping.
+    """
+    targets = probes or [(server[0], server[1] + offset) for offset in range(3)]
+    if (len(targets) != 3 or len(set(targets)) != 3
+            or any(not 1 <= port <= 65535 for _, port in targets)):
+        raise ValueError("provide exactly three distinct IPv4 probe endpoints")
+    endpoint = Endpoint()
+    try:
+        samples = [probe(endpoint, target) for target in targets]
+    except (OSError, ValueError):
+        samples = []
+    finally:
+        endpoint.close()
+    mapping, other_port, other_ip = filter_probe(targets[0], timeout)
+    if mapping is None:
+        filtering = "unknown"
+    elif other_ip:
+        filtering = "full-cone"
+    elif other_port:
+        filtering = "address-restricted-or-full-cone"
+    else:
+        filtering = "port-restricted"
+    mapping_label = classify_mapping(samples)
+    if mapping_label in ("sequential", "irregular", "multi-ip"):
+        nat_type = "NAT4"
+    elif mapping_label == "stable":
+        nat_type = {"full-cone": "NAT1", "address-restricted-or-full-cone": "NAT1/NAT2",
+                    "port-restricted": "NAT3"}.get(filtering, "unknown")
+    else:
+        nat_type = "unknown"
+    return {"mapping": mapping_label, "filtering": filtering, "type": nat_type, "samples": samples}
+
+
 @dataclass
 class Packet:
     kind: str
@@ -258,6 +356,7 @@ class ServerConfig:
     rounds: int = 12
     round_ms: int = 1500
     gap_ms: int = 500
+    filter_ip: Optional[str] = None
 
 
 class Server(Managed):
@@ -277,6 +376,7 @@ class Server(Managed):
         self.error = None
         self.probe_replies = 0
         self.sockets = []
+        self.filter_sock = None
         try:
             listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             self.sockets.append(listener)
@@ -286,9 +386,14 @@ class Server(Managed):
             self.address = listener.getsockname()
             for offset in range(3):
                 self.sockets.append(udp_bind((bind[0], bind[1] + offset if bind[1] else 0)))
-            self.probes = [s.getsockname() for s in self.sockets[1:]]
+            self.observers = self.sockets[1:]
+            self.probes = [s.getsockname() for s in self.observers]
+            if cfg.filter_ip is not None:
+                # Optional second local address, used only to classify filtering.
+                self.filter_sock = udp_bind((str(ipaddress.IPv4Address(cfg.filter_ip)),
+                                             bind[1] if bind[1] else 0))
         except BaseException:
-            for sock in self.sockets:
+            for sock in self.sockets + ([self.filter_sock] if self.filter_sock else []):
                 sock.close()
             raise
         self.thread = threading.Thread(target=self._loop, name="coordinator", daemon=True)
@@ -330,6 +435,19 @@ class Server(Managed):
                                     reply = "N4 SEEN {} {}".format(f[2], addr_text(source))
                                     if udp_send(sock, reply.encode("ascii"), source):
                                         self.probe_replies += 1
+                                elif len(f) == 3 and f[:2] == ["N4", "FILTER"] and valid_label(f[2]):
+                                    # Acknowledge from the contacted observer, then probe the
+                                    # same mapping from sources this client socket never used.
+                                    reply = "N4 FILTER-ACK {} {}{}".format(
+                                        f[2], addr_text(source), " foreign" if self.filter_sock else "")
+                                    if udp_send(sock, reply.encode("ascii"), source):
+                                        self.probe_replies += 1
+                                        probe = "N4 FILTER-PROBE {}".format(f[2]).encode("ascii")
+                                        for other in self.observers:
+                                            if other is not sock:
+                                                udp_send(other, probe, source)
+                                        if self.filter_sock is not None:
+                                            udp_send(self.filter_sock, probe, source)
                     with self.lock:
                         expired = [room for room, (_, _, since) in self.pending.items()
                                    if time.monotonic() - since >= 55]
@@ -434,7 +552,7 @@ class Server(Managed):
             self._release(control)
         for worker in self.workers:
             worker.join(2)
-        for sock in self.sockets:
+        for sock in self.sockets + ([self.filter_sock] if self.filter_sock else []):
             sock.close()
 
 
@@ -565,7 +683,7 @@ def punch(cfg, endpoints, target, session, other, r, duration):
                    best.total_rtt * 1000 / best.pongs if best.pongs else 0.0)
 
 
-def run_peer(cfg, on_connected=None):
+def run_peer(cfg, on_connected=None, on_probes=None):
     if (not valid_label(cfg.room) or not valid_label(cfg.id) or len(cfg.id) > 32
             or cfg.strategy not in ("predict", "fanout") or not 1 <= cfg.fanout <= 512
             or not 1 <= cfg.pps <= 2000 or not 1 <= cfg.port_low <= cfg.port_high - 3
@@ -588,6 +706,8 @@ def run_peer(cfg, on_connected=None):
         probes = cfg.probes or [address("{}:{}".format(cfg.server[0], p)) for p in f[6].split(",")]
         if len(probes) != 3 or len(set(probes)) != 3:
             raise ValueError("provide exactly three distinct IPv4 probe endpoints")
+        if on_probes is not None:
+            on_probes(probes)
         rng, last, expected_round = Rng(cfg.seed), Attempt(), 0
         while True:
             line = control.recv()
@@ -841,7 +961,11 @@ def main(argv=None):
     server.add_argument("--rounds", type=int, default=12)
     server.add_argument("--round-ms", type=int, default=1500)
     server.add_argument("--gap-ms", type=int, default=500)
+    server.add_argument("--filter-ip", help="optional second local IPv4 address for full-cone detection")
     peer = commands.add_parser("peer", help="try a direct UDP connection; no relay fallback")
+    natprobe = commands.add_parser("natprobe", help="classify this host's NAT mapping and filtering")
+    natprobe.add_argument("--server", required=True, help="coordinator address, e.g. 203.0.113.10:40000")
+    natprobe.add_argument("--probes", help="three distinct literal IPv4:port endpoints, comma separated")
     peer.add_argument("--server", required=True)
     peer.add_argument("--room", required=True)
     peer.add_argument("--id", required=True)
@@ -860,7 +984,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "server":
-            cfg = ServerConfig(args.rounds, args.round_ms, args.gap_ms)
+            cfg = ServerConfig(args.rounds, args.round_ms, args.gap_ms, args.filter_ip)
             with Server(address(args.bind, allow_zero=True), cfg) as instance:
                 log("[server] TCP={} UDP={} no data relay".format(
                     addr_text(instance.address), ",".join(addr_text(p) for p in instance.probes)))
@@ -873,6 +997,13 @@ def main(argv=None):
                              args.seed if args.seed is not None else secrets.randbits(64),
                              [address(p) for p in args.probes.split(",")] if args.probes else None)
             return 0 if run_peer(cfg).connected else 2
+        elif args.command == "natprobe":
+            value = nat_behavior(address(args.server),
+                                 [address(p) for p in args.probes.split(",")] if args.probes else None)
+            log("[natprobe] mapping={} filtering={} type={} samples=[{}]".format(
+                value["mapping"], value["filtering"], value["type"],
+                ",".join(addr_text(sample) for sample in value["samples"])))
+            return 0 if value["type"] != "unknown" else 2
         else:
             cases = CASES if args.case == "all" else (args.case,)
             results = [run_lab(case, args.seed, args.trace == "true", args.round_ms) for case in cases]
