@@ -485,7 +485,8 @@ def main(argv=None):
         command.add_argument("--port-min", type=int, default=1024)
         command.add_argument("--port-max", type=int, default=65535)
         command.add_argument("--probes")
-        command.add_argument("--rate-kib", type=int, default=512, help="per-direction payload rate cap, KiB/s")
+        command.add_argument("--rate-kib", type=int, default=512,
+                            help="per-direction payload rate cap, KiB/s; 0 disables the cap")
         if role == "serve":
             command.add_argument("--target", default="127.0.0.1:5005", help="fixed TCP service on NAS")
         else:
@@ -503,8 +504,8 @@ def main(argv=None):
         listen = n.address(args.listen, allow_zero=True) if not is_server else None
         if listen and not ipaddress.IPv4Address(listen[0]).is_loopback:
             raise ValueError("--listen must be a loopback address, e.g. 127.0.0.1:18080")
-        if not 16 <= args.rate_kib <= 10240:
-            raise ValueError("--rate-kib must be 16..10240")
+        if not 0 <= args.rate_kib <= 10240:
+            raise ValueError("--rate-kib must be 0..10240 (0 disables the cap)")
         cfg = n.PeerConfig(n.address(args.server), args.room, args.id, args.strategy,
                            args.fanout, args.pps, args.port_min, args.port_max, secrets.randbits(64),
                            [n.address(p) for p in args.probes.split(",")] if args.probes else None)

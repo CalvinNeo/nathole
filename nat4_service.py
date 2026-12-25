@@ -85,7 +85,7 @@ def load_config(filename):
             raise ValueError("invalid peer strategy")
         options = {}
         for key, default, low, high in (("fanout", 32, 1, 512), ("pps", 200, 1, 2000),
-                                        ("rate_kib", 512, 16, 10240),
+                                        ("rate_kib", 512, 0, 10240),
                                         ("port_min", 1024, 1, 65532), ("port_max", 65535, 4, 65535)):
             item = peer.get(key, default)
             if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:

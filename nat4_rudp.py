@@ -34,7 +34,8 @@ class ReliableUDP(asyncio.DatagramProtocol):
     def __init__(self, remote, session, own_id, other_id, secret, is_server,
                  gateway=None, rate=512 * 1024, keepalive=5.0, idle_timeout=30.0,
                  send_hook=None):
-        if len(secret) != 32 or rate <= 0 or keepalive <= 0 or idle_timeout <= keepalive:
+        # rate == 0 disables the per-direction pacing cap; the congestion window still bounds it.
+        if len(secret) != 32 or rate < 0 or keepalive <= 0 or idle_timeout <= keepalive:
             raise ValueError("invalid reliable transport options")
         context = ("N4R1|" + session + "|" + "|".join(sorted((own_id, other_id)))).encode("ascii")
         self.tag = hashlib.sha256(context).digest()[:16]
@@ -218,8 +219,9 @@ class ReliableUDP(asyncio.DatagramProtocol):
             while self.error is None:
                 self.wakeup.clear()
                 now = time.monotonic()
-                self.tokens = min(CHUNK * 8.0, self.tokens + (now - self.token_time) * self.rate)
-                self.token_time = now
+                if self.rate > 0:
+                    self.tokens = min(CHUNK * 8.0, self.tokens + (now - self.token_time) * self.rate)
+                    self.token_time = now
                 if now - self.last_rx > self.idle_timeout:
                     raise TimeoutError("direct UDP path lost (no authenticated packets); restart both tunnel peers")
                 if not self.ready.is_set():
@@ -229,7 +231,8 @@ class ReliableUDP(asyncio.DatagramProtocol):
                 else:
                     reduced = False
                     for seq, pending in list(self.pending.items()):
-                        if now - pending.sent >= pending.timeout and self.tokens >= len(pending.data):
+                        if (now - pending.sent >= pending.timeout
+                                and (self.rate <= 0 or self.tokens >= len(pending.data))):
                             if pending.retries >= 10:
                                 raise TimeoutError("UDP retransmission budget exhausted")
                             if not reduced:
@@ -239,10 +242,12 @@ class ReliableUDP(asyncio.DatagramProtocol):
                             pending.timeout = min(3.0, pending.timeout * 2)
                             pending.sent = now
                             self._send(DATA, seq, pending.data)
-                            self.tokens -= len(pending.data)
+                            if self.rate > 0:
+                                self.tokens -= len(pending.data)
                             self.retransmissions += 1
                     while (not self.tx_queue.empty() and len(self.pending) < int(self.cwnd)
-                           and self.tx_next < self.peer_ack + WINDOW and self.tokens >= CHUNK):
+                           and self.tx_next < self.peer_ack + WINDOW
+                           and (self.rate <= 0 or self.tokens >= CHUNK)):
                         data = self.tx_queue.get_nowait()
                         self.pending[self.tx_next] = Pending(data, now, self.rto)
                         self._send(DATA, self.tx_next, data)
