@@ -27,8 +27,9 @@ FRAME = struct.Struct("!BII")
 OPEN, OPEN_OK, DATA, FIN, RESET, CREDIT = range(1, 7)
 BLOCK = 16384
 # Per-stream in-flight credit. It must stay above WINDOW * CHUNK of the transport,
-# otherwise this layer, not the congestion window, bounds the throughput.
-CREDIT_LIMIT = 1 << 20
+# otherwise this layer, not the congestion window, bounds the throughput. The
+# transport negotiates the effective value with the peer at HELLO.
+CREDIT_LIMIT = rudp.CREDIT_LIMIT
 MAX_STREAMS = 16
 # Interval of the periodic [transport] stats line that reports congestion state.
 STATS_INTERVAL = 2.0
@@ -139,7 +140,7 @@ class TLSBridge:
         self.raw_writer = self.writer = None
         self.error = None
 
-    async def start(self, context, is_server):
+    async def start(self, context, is_server, limit=CREDIT_LIMIT):
         app, wire = socket.socketpair()
         app.setblocking(False)
         wire.setblocking(False)
@@ -174,7 +175,7 @@ class TLSBridge:
             # not close their raw socket again when certificate checks fail.
             owned_app, app = app, None
             if is_server:
-                reader = asyncio.StreamReader(limit=CREDIT_LIMIT)
+                reader = asyncio.StreamReader(limit=limit)
                 protocol = asyncio.StreamReaderProtocol(reader)
                 transport, _ = await asyncio.get_running_loop().connect_accepted_socket(
                     lambda: protocol, owned_app, ssl=context, ssl_handshake_timeout=15)
@@ -183,7 +184,7 @@ class TLSBridge:
             else:
                 self.reader, self.writer = await asyncio.open_connection(
                     sock=owned_app, ssl=context, server_hostname="nat4-nas", ssl_handshake_timeout=15,
-                    limit=CREDIT_LIMIT)
+                    limit=limit)
             return self.reader, self.writer
         except BaseException:
             if app is not None:
@@ -209,8 +210,8 @@ class Stream:
     def __init__(self, owner, sid, reader=None, writer=None):
         self.owner, self.sid = owner, sid
         self.reader, self.writer = reader, writer
-        self.credit = CREDIT_LIMIT
-        self.receive_credit = CREDIT_LIMIT
+        self.credit = owner.send_credit
+        self.receive_credit = owner.receive_credit
         self.buffer = bytearray()
         self.credit_event = asyncio.Event()
         self.data_event = asyncio.Event()
@@ -292,9 +293,14 @@ class Stream:
 
 
 class Multiplexer:
-    def __init__(self, reader, writer, is_server, target=None, listen=("127.0.0.1", 18080)):
+    def __init__(self, reader, writer, is_server, target=None, listen=("127.0.0.1", 18080),
+                 send_credit=None, receive_credit=None):
         self.reader, self.writer = reader, writer
         self.is_server, self.target, self.listen = is_server, target, listen
+        # Negotiated with the peer through the transport handshake.
+        self.send_credit = CREDIT_LIMIT if send_credit is None else int(send_credit)
+        self.receive_credit = CREDIT_LIMIT if receive_credit is None else int(receive_credit)
+        self.buffer_limit = max(CREDIT_LIMIT, self.receive_credit)
         self.streams = {}
         self.next_sid = 1
         self.last_open = 0
@@ -341,7 +347,7 @@ class Multiplexer:
     async def _open_target(self, stream):
         try:
             stream.reader, stream.writer = await asyncio.wait_for(
-                asyncio.open_connection(*self.target, limit=CREDIT_LIMIT), 5)
+                asyncio.open_connection(*self.target, limit=self.buffer_limit), 5)
             await self.send(OPEN_OK, stream.sid)
             stream.start()
         except asyncio.CancelledError:
@@ -391,7 +397,7 @@ class Multiplexer:
                 stream.data_event.set()
             elif kind == CREDIT:
                 amount = struct.unpack("!I", payload)[0]
-                if amount == 0 or stream.credit + amount > CREDIT_LIMIT:
+                if amount == 0 or stream.credit + amount > self.send_credit:
                     raise ValueError("invalid stream credit")
                 stream.credit += amount
                 stream.credit_event.set()
@@ -406,7 +412,7 @@ class Multiplexer:
             if self.is_server:
                 n.log("[tunnel] TUNNEL_READY target={} mutual_TLS=true".format(n.addr_text(self.target)))
             else:
-                self.listener = await asyncio.start_server(self._accept, *self.listen, limit=CREDIT_LIMIT)
+                self.listener = await asyncio.start_server(self._accept, *self.listen, limit=self.buffer_limit)
                 self.listen = self.listener.sockets[0].getsockname()
                 n.log("[tunnel] TUNNEL_READY listen={} mutual_TLS=true".format(n.addr_text(self.listen)))
             self.ready.set()
@@ -457,8 +463,9 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
                     "{}={}".format(name, value) for name, value in values.items()))
 
         reporter = asyncio.create_task(report())
-        reader, writer = await bridge.start(context, is_server)
-        mux = Multiplexer(reader, writer, is_server, target, listen)
+        reader, writer = await bridge.start(context, is_server, max(CREDIT_LIMIT, channel.rx_credit))
+        mux = Multiplexer(reader, writer, is_server, target, listen,
+                          send_credit=channel.tx_credit, receive_credit=channel.rx_credit)
         task = asyncio.create_task(mux.run())
         if on_ready:
             # Test/deployment integration hook; never exposes private key bytes.
@@ -508,13 +515,17 @@ def main(argv=None):
         command.add_argument("--rate-kib", type=int, default=512,
                             help="per-direction payload rate cap, KiB/s; 0 disables the cap")
         command.add_argument("--chunk", type=int, default=None,
-                            help="payload bytes per packet when sending (1..%d, default %d)"
-                                 % (rudp.CHUNK, rudp.CHUNK))
+                            help="preferred payload bytes per packet (1..%d, default %d); the peer "
+                                 "limit exchanged at HELLO can lower it" % (rudp.MAX_CHUNK, rudp.CHUNK))
         command.add_argument("--window", type=int, default=None,
-                            help="maximum packets in flight when sending (1..%d, default %d)"
-                                 % (rudp.WINDOW, rudp.WINDOW))
+                            help="preferred packets in flight (1..%d, default %d); the peer limit "
+                                 "exchanged at HELLO can lower it" % (rudp.MAX_WINDOW, rudp.WINDOW))
         command.add_argument("--queue", type=int, default=None,
                             help="send and receive buffer size in packets (default %d)" % rudp.QUEUE)
+        command.add_argument("--credit", type=int, default=None,
+                            help="preferred per-stream credit in bytes (1..%d, default %d); the peer "
+                                 "limit exchanged at HELLO can lower it"
+                                 % (rudp.MAX_CREDIT, rudp.CREDIT_LIMIT))
         if role == "serve":
             command.add_argument("--target", default="127.0.0.1:5005", help="fixed TCP service on NAS")
         else:
@@ -534,9 +545,10 @@ def main(argv=None):
             raise ValueError("--listen must be a loopback address, e.g. 127.0.0.1:18080")
         if not 0 <= args.rate_kib <= 10240:
             raise ValueError("--rate-kib must be 0..10240 (0 disables the cap)")
-        for name, value, limit in (("--chunk", args.chunk, rudp.CHUNK),
-                                   ("--window", args.window, rudp.WINDOW),
-                                   ("--queue", args.queue, 65536)):
+        for name, value, limit in (("--chunk", args.chunk, rudp.MAX_CHUNK),
+                                   ("--window", args.window, rudp.MAX_WINDOW),
+                                   ("--queue", args.queue, 65536),
+                                   ("--credit", args.credit, rudp.MAX_CREDIT)):
             if value is not None and not 1 <= value <= limit:
                 raise ValueError("%s must be 1..%d" % (name, limit))
         cfg = n.PeerConfig(n.address(args.server), args.room, args.id, args.strategy,
@@ -552,7 +564,8 @@ def main(argv=None):
                     print(json.dumps({"version": 1, "event": "ready", key: n.addr_text(value)}), flush=True)
             asyncio.run(run_tunnel(endpoint, remote, session, args.id, other, is_server,
                                    secret, context, target, listen, on_ready=ready, rate=args.rate_kib * 1024,
-                                   chunk=args.chunk, window=args.window, queue=args.queue))
+                                   chunk=args.chunk, window=args.window, queue=args.queue,
+                                   credit=args.credit))
 
         def start_nat_report(probes):
             def report():

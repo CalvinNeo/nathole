@@ -100,6 +100,35 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(a.rejected + b.rejected, 0)  # Replayed duplicates.
         self.assertLessEqual(max(len(a.reorder), len(b.reorder)), r.WINDOW)
 
+    async def test_hello_negotiates_the_smaller_chunk_and_window(self):
+        keys = (b"k" * 32, b"k" * 32)
+        endpoints = [self.stack.enter_context(n.Endpoint()) for _ in range(2)]
+        remotes = (loopback_address(endpoints[1]), loopback_address(endpoints[0]))
+        # The first peer prefers larger values; the second prefers smaller ones.
+        a = await r.attach(endpoints[0], remotes[0], "test-session", "0", "1", keys[0], True,
+                           chunk=1400, window=512, rate=0, credit=4 << 20)
+        b = await r.attach(endpoints[1], remotes[1], "test-session", "1", "0", keys[1], False,
+                           chunk=1000, window=64, rate=0, credit=512 * 1024)
+        self.channels.extend([a, b])
+        await asyncio.gather(a.wait_ready(), b.wait_ready())
+        # Each side sends only what the other accepts, and accepts what it advertised.
+        self.assertEqual((a.tx_chunk, a.tx_window), (1200, 256))
+        self.assertEqual((b.tx_chunk, b.tx_window), (1000, 64))
+        self.assertEqual((a.rx_chunk, a.rx_window), (r.MAX_CHUNK, 512))
+        self.assertEqual((b.rx_chunk, b.rx_window), (1200, 256))
+        # The per-stream credit follows the same rule in each direction.
+        self.assertEqual((a.tx_credit, a.rx_credit), (r.CREDIT_LIMIT, 4 << 20))
+        self.assertEqual((b.tx_credit, b.rx_credit), (512 * 1024, r.CREDIT_LIMIT))
+        payload = secrets.token_bytes(50000)
+        received = bytearray()
+
+        async def drain():
+            while len(received) < len(payload):
+                received.extend(await b.read())
+
+        await asyncio.wait_for(asyncio.gather(a.write(payload), drain()), 30)
+        self.assertEqual(bytes(received), payload)
+
     async def test_wrong_shared_key_never_authenticates(self):
         a, b = await self.pair(keys=(b"a" * 32, b"b" * 32))
         results = await asyncio.gather(a.wait_ready(0.5), b.wait_ready(0.5), return_exceptions=True)

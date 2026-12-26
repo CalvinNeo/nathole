@@ -17,13 +17,23 @@ import nat4_demo as n
 HEADER = struct.Struct("!4sB16sQQQQ")
 MAGIC = b"N4R1"
 DATA, ACK, HELLO, HELLO_ACK, PING, PONG = range(6)
-# Both peers must run the same three values; a mismatch drops data packets.
+# Baseline values. A peer that does not advertise its limits is assumed to use them.
 CHUNK = 1200
 WINDOW = 256
 QUEUE = 512
 # The selective-ack mask is one 64-bit header field, so only the first SACK_SPAN
 # packets after the cumulative acknowledgement are reported individually.
 SACK_SPAN = min(WINDOW, 64)
+# Largest values a peer may configure. 1370 payload bytes plus the 85-byte header
+# and HMAC and the 28-byte IP and UDP headers still fit a 1492-byte path MTU.
+MAX_CHUNK = 1370
+MAX_WINDOW = 1024
+# Per-stream credit of the multiplex layer above. It is advertised with the
+# transport limits so both peers agree before any stream opens.
+CREDIT_LIMIT = 1 << 20
+MAX_CREDIT = 16 << 20
+# HELLO and HELLO_ACK carry the receive limits in the mask field behind this tag.
+HELLO_TAG = 0x4E34
 
 
 @dataclass
@@ -37,15 +47,27 @@ class Pending:
 class ReliableUDP(asyncio.DatagramProtocol):
     def __init__(self, remote, session, own_id, other_id, secret, is_server,
                  gateway=None, rate=512 * 1024, keepalive=5.0, idle_timeout=30.0,
-                 send_hook=None, chunk=None, window=None, queue=None):
+                 send_hook=None, chunk=None, window=None, queue=None, credit=None):
         # rate == 0 disables the per-direction pacing cap; the congestion window still bounds it.
         if len(secret) != 32 or rate < 0 or keepalive <= 0 or idle_timeout <= keepalive:
             raise ValueError("invalid reliable transport options")
-        # Send-side tuning can only lower the built-in limits. The receive side keeps
-        # accepting the full protocol maximum, so a peer with larger values stays compatible.
-        self.tx_chunk = CHUNK if chunk is None else max(1, min(CHUNK, int(chunk)))
-        self.tx_window = WINDOW if window is None else max(1, min(WINDOW, int(window)))
-        self.buffer = QUEUE if queue is None else max(1, int(queue))
+        # A configured value is a preference for sending. What this side accepts never
+        # drops below the baseline, so a peer that does not negotiate keeps working;
+        # a larger value also raises what this side accepts and advertises.
+        self.preferred_chunk = CHUNK if chunk is None else max(1, min(MAX_CHUNK, int(chunk)))
+        self.preferred_window = WINDOW if window is None else max(1, min(MAX_WINDOW, int(window)))
+        self.rx_chunk = max(CHUNK, self.preferred_chunk)
+        self.rx_window = max(WINDOW, self.preferred_window)
+        # Until the peer advertises its own limits, assume the baseline.
+        self.peer_chunk, self.peer_window = CHUNK, WINDOW
+        self.tx_chunk = min(self.preferred_chunk, self.peer_chunk)
+        self.tx_window = min(self.preferred_window, self.peer_window)
+        self.buffer = max(1, int(queue)) if queue is not None else max(QUEUE, self.rx_window)
+        # The multiplex layer above follows the same pattern for its per-stream credit.
+        self.preferred_credit = CREDIT_LIMIT if credit is None else max(1, min(MAX_CREDIT, int(credit)))
+        self.rx_credit = max(CREDIT_LIMIT, self.preferred_credit)
+        self.peer_credit = CREDIT_LIMIT
+        self.tx_credit = min(self.preferred_credit, self.peer_credit)
         context = ("N4R1|" + session + "|" + "|".join(sorted((own_id, other_id)))).encode("ascii")
         self.tag = hashlib.sha256(context).digest()[:16]
         self.tx_key = hmac.new(secret, context + (b"nas" if is_server else b"client"), "sha256").digest()
@@ -100,10 +122,34 @@ class ReliableUDP(asyncio.DatagramProtocol):
         if self.error is not None:
             raise ConnectionError(str(self.error)) from self.error
 
+    def _advertisement(self):
+        """Encode the receive limits this side accepts for a HELLO or HELLO_ACK packet."""
+        return ((self.rx_credit >> 10) << 48) | (HELLO_TAG << 32) | (self.rx_chunk << 16) | self.rx_window
+
+    def _learn_peer(self, mask):
+        """Adopt the peer's receive limits from one HELLO or HELLO_ACK packet."""
+        if (mask >> 32) & 0xFFFF != HELLO_TAG:
+            return  # An older peer puts a plain selective-ack mask in this field.
+        chunk, window, credit_kib = (mask >> 16) & 0xFFFF, mask & 0xFFFF, mask >> 48
+        # A peer that negotiates without a credit field keeps the baseline credit.
+        credit = credit_kib << 10 if credit_kib else CREDIT_LIMIT
+        if not (1 <= chunk <= MAX_CHUNK and 1 <= window <= MAX_WINDOW and 1 <= credit <= MAX_CREDIT):
+            return
+        if (chunk, window, credit) == (self.peer_chunk, self.peer_window, self.peer_credit):
+            return
+        self.peer_chunk, self.peer_window, self.peer_credit = chunk, window, credit
+        # Only sending follows the peer; the receive limits stay as configured.
+        self.tx_chunk = min(self.preferred_chunk, chunk)
+        self.tx_window = min(self.preferred_window, window)
+        self.tx_credit = min(self.preferred_credit, credit)
+
     def _send(self, kind, seq=0, data=b""):
         if self.error is not None or self.transport is None:
             return
-        mask = sum(1 << (s - self.rx_next) for s in self.reorder if s < self.rx_next + SACK_SPAN)
+        if kind in (HELLO, HELLO_ACK):
+            mask = self._advertisement()
+        else:
+            mask = sum(1 << (s - self.rx_next) for s in self.reorder if s < self.rx_next + SACK_SPAN)
         header = HEADER.pack(MAGIC, kind, self.tag, self.packet_no, seq, self.rx_next, mask)
         self.packet_no += 1
         if kind == DATA:
@@ -143,7 +189,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
             if wrapped is None:
                 return
             source, packet = wrapped
-        if source != self.remote or not HEADER.size + 32 <= len(packet) <= HEADER.size + CHUNK + 32:
+        if source != self.remote or not HEADER.size + 32 <= len(packet) <= HEADER.size + self.rx_chunk + 32:
             return
         body, signature = packet[:-32], packet[-32:]
         if not hmac.compare_digest(hmac.new(self.rx_key, body, "sha256").digest(), signature):
@@ -159,9 +205,13 @@ class ReliableUDP(asyncio.DatagramProtocol):
             return
         self.last_rx = time.monotonic()
         self.peer_ack = max(self.peer_ack, ack)
+        sack = mask
+        if kind in (HELLO, HELLO_ACK):
+            sack = 0  # This field carries the peer's receive limits instead.
+            self._learn_peer(mask)
         newly_acked = []
         for s, pending in self.pending.items():
-            if s < ack or (ack <= s < ack + SACK_SPAN and mask & (1 << (s - ack))):
+            if s < ack or (ack <= s < ack + SACK_SPAN and sack & (1 << (s - ack))):
                 newly_acked.append(s)
                 if pending.retries == 0:
                     sample = max(0.001, self.last_rx - pending.sent)
@@ -181,7 +231,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
         elif kind == PING:
             self._send(PONG)
         elif kind == DATA:
-            if self.rx_next <= seq < self.rx_next + WINDOW:
+            if self.rx_next <= seq < self.rx_next + self.rx_window:
                 self.reorder.setdefault(seq, data)
                 self._flush_received()
             self._send(ACK)
@@ -287,6 +337,13 @@ class ReliableUDP(asyncio.DatagramProtocol):
             "window": self.tx_window,
             "max_inflight_bytes": self.tx_window * self.tx_chunk,
             "chunk": self.tx_chunk,
+            "peer_chunk": self.peer_chunk,
+            "peer_window": self.peer_window,
+            "rx_chunk": self.rx_chunk,
+            "rx_window": self.rx_window,
+            "credit": self.tx_credit,
+            "peer_credit": self.peer_credit,
+            "rx_credit": self.rx_credit,
             "sack_span": SACK_SPAN,
             "queue": self.buffer,
             "rate": self.rate,
