@@ -17,9 +17,13 @@ import nat4_demo as n
 HEADER = struct.Struct("!4sB16sQQQQ")
 MAGIC = b"N4R1"
 DATA, ACK, HELLO, HELLO_ACK, PING, PONG = range(6)
-CHUNK = 1000
-WINDOW = 64
-QUEUE = 128
+# Both peers must run the same three values; a mismatch drops data packets.
+CHUNK = 1200
+WINDOW = 256
+QUEUE = 512
+# The selective-ack mask is one 64-bit header field, so only the first SACK_SPAN
+# packets after the cumulative acknowledgement are reported individually.
+SACK_SPAN = min(WINDOW, 64)
 
 
 @dataclass
@@ -93,7 +97,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
     def _send(self, kind, seq=0, data=b""):
         if self.error is not None or self.transport is None:
             return
-        mask = sum(1 << (s - self.rx_next) for s in self.reorder if s < self.rx_next + WINDOW)
+        mask = sum(1 << (s - self.rx_next) for s in self.reorder if s < self.rx_next + SACK_SPAN)
         header = HEADER.pack(MAGIC, kind, self.tag, self.packet_no, seq, self.rx_next, mask)
         self.packet_no += 1
         body = header + data
@@ -149,7 +153,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.peer_ack = max(self.peer_ack, ack)
         newly_acked = []
         for s, pending in self.pending.items():
-            if s < ack or (ack <= s < ack + WINDOW and mask & (1 << (s - ack))):
+            if s < ack or (ack <= s < ack + SACK_SPAN and mask & (1 << (s - ack))):
                 newly_acked.append(s)
                 if pending.retries == 0:
                     sample = max(0.001, self.last_rx - pending.sent)

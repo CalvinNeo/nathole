@@ -26,7 +26,9 @@ import nat4_rudp as rudp
 FRAME = struct.Struct("!BII")
 OPEN, OPEN_OK, DATA, FIN, RESET, CREDIT = range(1, 7)
 BLOCK = 16384
-CREDIT_LIMIT = 65536
+# Per-stream in-flight credit. It must stay above WINDOW * CHUNK of the transport,
+# otherwise this layer, not the congestion window, bounds the throughput.
+CREDIT_LIMIT = 1 << 20
 MAX_STREAMS = 16
 
 
