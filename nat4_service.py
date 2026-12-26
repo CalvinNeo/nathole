@@ -91,6 +91,14 @@ def load_config(filename):
             if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:
                 raise ValueError("invalid peer %s" % key)
             options[key] = item
+        # Optional send-side transport tuning; absent keys keep the built-in limits.
+        for key, low, high in (("chunk", 1, 4096), ("window", 1, 4096), ("queue", 1, 65536)):
+            item = peer.get(key)
+            if item is None:
+                continue
+            if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:
+                raise ValueError("invalid peer %s" % key)
+            options[key] = item
         if options["port_max"] - options["port_min"] < 3:
             raise ValueError("peer port range is too small")
         argv = [role, "--events-json", "--server", server, "--room", room,

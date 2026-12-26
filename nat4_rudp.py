@@ -37,10 +37,15 @@ class Pending:
 class ReliableUDP(asyncio.DatagramProtocol):
     def __init__(self, remote, session, own_id, other_id, secret, is_server,
                  gateway=None, rate=512 * 1024, keepalive=5.0, idle_timeout=30.0,
-                 send_hook=None):
+                 send_hook=None, chunk=None, window=None, queue=None):
         # rate == 0 disables the per-direction pacing cap; the congestion window still bounds it.
         if len(secret) != 32 or rate < 0 or keepalive <= 0 or idle_timeout <= keepalive:
             raise ValueError("invalid reliable transport options")
+        # Send-side tuning can only lower the built-in limits. The receive side keeps
+        # accepting the full protocol maximum, so a peer with larger values stays compatible.
+        self.tx_chunk = CHUNK if chunk is None else max(1, min(CHUNK, int(chunk)))
+        self.tx_window = WINDOW if window is None else max(1, min(WINDOW, int(window)))
+        self.buffer = QUEUE if queue is None else max(1, int(queue))
         context = ("N4R1|" + session + "|" + "|".join(sorted((own_id, other_id)))).encode("ascii")
         self.tag = hashlib.sha256(context).digest()[:16]
         self.tx_key = hmac.new(secret, context + (b"nas" if is_server else b"client"), "sha256").digest()
@@ -53,8 +58,8 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.ready = asyncio.Event()
         self.wakeup = asyncio.Event()
         self.error = None
-        self.tx_queue = asyncio.Queue(QUEUE)
-        self.rx_queue = asyncio.Queue(QUEUE)
+        self.tx_queue = asyncio.Queue(self.buffer)
+        self.rx_queue = asyncio.Queue(self.buffer)
         self.pending = {}
         self.reorder = {}
         self.tx_next = self.rx_next = self.peer_ack = 0
@@ -168,7 +173,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
                     self.rto = min(2.0, max(0.1, self.srtt + 4 * self.rttvar))
         for s in newly_acked:
             del self.pending[s]
-            self.cwnd = min(float(WINDOW), self.cwnd + 1 / self.cwnd)
+            self.cwnd = min(float(self.tx_window), self.cwnd + 1 / self.cwnd)
         if kind == HELLO:
             self._send(HELLO_ACK)
         elif kind == HELLO_ACK:
@@ -199,12 +204,12 @@ class ReliableUDP(asyncio.DatagramProtocol):
 
     async def write(self, data):
         # A single writer preserves byte-stream order; TLS bridge owns it.
-        for offset in range(0, len(data), CHUNK):
+        for offset in range(0, len(data), self.tx_chunk):
             while self.tx_queue.full():
                 self._check()
                 await asyncio.sleep(0.01)
             self._check()
-            self.tx_queue.put_nowait(data[offset:offset + CHUNK])
+            self.tx_queue.put_nowait(data[offset:offset + self.tx_chunk])
             self.wakeup.set()
 
     async def read(self):
@@ -253,7 +258,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
                                 self.tokens -= len(pending.data)
                             self.retransmissions += 1
                     while (not self.tx_queue.empty() and len(self.pending) < int(self.cwnd)
-                           and self.tx_next < self.peer_ack + WINDOW
+                           and self.tx_next < self.peer_ack + self.tx_window
                            and (self.rate <= 0 or self.tokens >= CHUNK)):
                         data = self.tx_queue.get_nowait()
                         self.pending[self.tx_next] = Pending(data, now, self.rto)
@@ -276,9 +281,17 @@ class ReliableUDP(asyncio.DatagramProtocol):
         """Current congestion, queue and counter state for periodic diagnostics."""
         return {
             "cwnd": round(self.cwnd, 2),
+            "cwnd_bytes": int(self.cwnd) * self.tx_chunk,
             "inflight": len(self.pending),
-            "window": WINDOW,
-            "chunk": CHUNK,
+            "inflight_bytes": len(self.pending) * self.tx_chunk,
+            "window": self.tx_window,
+            "max_inflight_bytes": self.tx_window * self.tx_chunk,
+            "chunk": self.tx_chunk,
+            "sack_span": SACK_SPAN,
+            "queue": self.buffer,
+            "rate": self.rate,
+            "keepalive": self.keepalive,
+            "idle_timeout": self.idle_timeout,
             "srtt_ms": None if self.srtt is None else round(self.srtt * 1000, 2),
             "rttvar_ms": round(self.rttvar * 1000, 2),
             "rto_ms": round(self.rto * 1000, 1),

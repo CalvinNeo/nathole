@@ -450,8 +450,11 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
             # A supervisor or the local browser parses this line for link diagnostics.
             while True:
                 await asyncio.sleep(STATS_INTERVAL)
+                values = dict(channel.stats())
+                values.update(credit_limit=CREDIT_LIMIT, block=BLOCK, max_streams=MAX_STREAMS,
+                              stats_interval=STATS_INTERVAL)
                 n.log("[transport] stats " + " ".join(
-                    "{}={}".format(name, value) for name, value in channel.stats().items()))
+                    "{}={}".format(name, value) for name, value in values.items()))
 
         reporter = asyncio.create_task(report())
         reader, writer = await bridge.start(context, is_server)
@@ -504,6 +507,14 @@ def main(argv=None):
         command.add_argument("--probes")
         command.add_argument("--rate-kib", type=int, default=512,
                             help="per-direction payload rate cap, KiB/s; 0 disables the cap")
+        command.add_argument("--chunk", type=int, default=None,
+                            help="payload bytes per packet when sending (1..%d, default %d)"
+                                 % (rudp.CHUNK, rudp.CHUNK))
+        command.add_argument("--window", type=int, default=None,
+                            help="maximum packets in flight when sending (1..%d, default %d)"
+                                 % (rudp.WINDOW, rudp.WINDOW))
+        command.add_argument("--queue", type=int, default=None,
+                            help="send and receive buffer size in packets (default %d)" % rudp.QUEUE)
         if role == "serve":
             command.add_argument("--target", default="127.0.0.1:5005", help="fixed TCP service on NAS")
         else:
@@ -523,6 +534,11 @@ def main(argv=None):
             raise ValueError("--listen must be a loopback address, e.g. 127.0.0.1:18080")
         if not 0 <= args.rate_kib <= 10240:
             raise ValueError("--rate-kib must be 0..10240 (0 disables the cap)")
+        for name, value, limit in (("--chunk", args.chunk, rudp.CHUNK),
+                                   ("--window", args.window, rudp.WINDOW),
+                                   ("--queue", args.queue, 65536)):
+            if value is not None and not 1 <= value <= limit:
+                raise ValueError("%s must be 1..%d" % (name, limit))
         cfg = n.PeerConfig(n.address(args.server), args.room, args.id, args.strategy,
                            args.fanout, args.pps, args.port_min, args.port_max, secrets.randbits(64),
                            [n.address(p) for p in args.probes.split(",")] if args.probes else None)
@@ -535,7 +551,8 @@ def main(argv=None):
                     value = mux.target if is_server else mux.listen
                     print(json.dumps({"version": 1, "event": "ready", key: n.addr_text(value)}), flush=True)
             asyncio.run(run_tunnel(endpoint, remote, session, args.id, other, is_server,
-                                   secret, context, target, listen, on_ready=ready, rate=args.rate_kib * 1024))
+                                   secret, context, target, listen, on_ready=ready, rate=args.rate_kib * 1024,
+                                   chunk=args.chunk, window=args.window, queue=args.queue))
 
         def start_nat_report(probes):
             def report():
