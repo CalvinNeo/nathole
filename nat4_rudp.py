@@ -70,6 +70,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.tokens = float(CHUNK * 4)
         self.token_time = self.last_rx
         self.retransmissions = self.sent_bytes = self.received_bytes = 0
+        self.data_packets = 0
         self.rejected = 0
 
     def connection_made(self, transport):
@@ -100,6 +101,8 @@ class ReliableUDP(asyncio.DatagramProtocol):
         mask = sum(1 << (s - self.rx_next) for s in self.reorder if s < self.rx_next + SACK_SPAN)
         header = HEADER.pack(MAGIC, kind, self.tag, self.packet_no, seq, self.rx_next, mask)
         self.packet_no += 1
+        if kind == DATA:
+            self.data_packets += 1
         body = header + data
         packet = body + hmac.new(self.tx_key, body, "sha256").digest()
         target = self.remote
@@ -268,6 +271,26 @@ class ReliableUDP(asyncio.DatagramProtocol):
             pass
         except Exception as error:
             self.fail(error)
+
+    def stats(self):
+        """Current congestion, queue and counter state for periodic diagnostics."""
+        return {
+            "cwnd": round(self.cwnd, 2),
+            "inflight": len(self.pending),
+            "window": WINDOW,
+            "chunk": CHUNK,
+            "srtt_ms": None if self.srtt is None else round(self.srtt * 1000, 2),
+            "rttvar_ms": round(self.rttvar * 1000, 2),
+            "rto_ms": round(self.rto * 1000, 1),
+            "retransmissions": self.retransmissions,
+            "data_packets": self.data_packets,
+            "sent_bytes": self.sent_bytes,
+            "received_bytes": self.received_bytes,
+            "tx_queue": self.tx_queue.qsize(),
+            "rx_queue": self.rx_queue.qsize(),
+            "reorder": len(self.reorder),
+            "rejected": self.rejected,
+        }
 
     async def close(self):
         self.fail(ConnectionError("tunnel closed"))

@@ -30,6 +30,8 @@ BLOCK = 16384
 # otherwise this layer, not the congestion window, bounds the throughput.
 CREDIT_LIMIT = 1 << 20
 MAX_STREAMS = 16
+# Interval of the periodic [transport] stats line that reports congestion state.
+STATS_INTERVAL = 2.0
 
 
 def find_openssl(explicit=None):
@@ -440,8 +442,18 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
     bridge = TLSBridge(channel)
     mux = None
     task = None
+    reporter = None
     try:
         await channel.wait_ready()
+
+        async def report():
+            # A supervisor or the local browser parses this line for link diagnostics.
+            while True:
+                await asyncio.sleep(STATS_INTERVAL)
+                n.log("[transport] stats " + " ".join(
+                    "{}={}".format(name, value) for name, value in channel.stats().items()))
+
+        reporter = asyncio.create_task(report())
         reader, writer = await bridge.start(context, is_server)
         mux = Multiplexer(reader, writer, is_server, target, listen)
         task = asyncio.create_task(mux.run())
@@ -453,6 +465,9 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
                 on_ready(mux)
         await task
     finally:
+        if reporter:
+            reporter.cancel()
+            await asyncio.gather(reporter, return_exceptions=True)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
