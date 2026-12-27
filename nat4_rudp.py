@@ -85,6 +85,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.pending = {}
         self.reorder = {}
         self.tx_next = self.rx_next = self.peer_ack = 0
+        self.peer_paused = False
         self.packet_no = 0
         self.rx_packet_high = -1
         self.rx_packet_bits = 0
@@ -204,16 +205,21 @@ class ReliableUDP(asyncio.DatagramProtocol):
             self.fail(ValueError("invalid authenticated transport frame"))
             return
         self.last_rx = time.monotonic()
-        self.peer_ack = max(self.peer_ack, ack)
         sack = mask
         if kind in (HELLO, HELLO_ACK):
             sack = 0  # This field carries the peer's receive limits instead.
             self._learn_peer(mask)
+        was_paused = self.peer_paused
+        if ack > self.peer_ack:
+            self.peer_ack = ack
+            self.peer_paused = False
+        if ack == self.peer_ack and sack & 1:
+            self.peer_paused = True
         newly_acked = []
         for s, pending in self.pending.items():
             if s < ack or (ack <= s < ack + SACK_SPAN and sack & (1 << (s - ack))):
                 newly_acked.append(s)
-                if pending.retries == 0:
+                if pending.retries == 0 and not was_paused:
                     sample = max(0.001, self.last_rx - pending.sent)
                     if self.srtt is None:
                         self.srtt, self.rttvar = sample, sample / 2
@@ -290,7 +296,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
                     if now >= hello_at:
                         self._send(HELLO)
                         hello_at = now + 0.3
-                else:
+                elif not self.peer_paused:
                     reduced = False
                     for seq, pending in list(self.pending.items()):
                         if (now - pending.sent >= pending.timeout
@@ -316,8 +322,9 @@ class ReliableUDP(asyncio.DatagramProtocol):
                         self.tx_next += 1
                         self.sent_bytes += len(data)
                         self.tokens -= len(data)
-                    if now - self.last_tx >= self.keepalive:
-                        self._send(PING)
+                probe_interval = min(self.keepalive, 1.0) if self.peer_paused else self.keepalive
+                if self.ready.is_set() and now - self.last_tx >= probe_interval:
+                    self._send(PING)
                 try:
                     await asyncio.wait_for(self.wakeup.wait(), 0.01)
                 except asyncio.TimeoutError:
@@ -339,6 +346,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
             "chunk": self.tx_chunk,
             "peer_chunk": self.peer_chunk,
             "peer_window": self.peer_window,
+            "peer_paused": int(self.peer_paused),
             "rx_chunk": self.rx_chunk,
             "rx_window": self.rx_window,
             "credit": self.tx_credit,

@@ -100,6 +100,46 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreater(a.rejected + b.rejected, 0)  # Replayed duplicates.
         self.assertLessEqual(max(len(a.reorder), len(b.reorder)), r.WINDOW)
 
+    async def test_full_receive_queue_pauses_retries_until_a_window_update(self):
+        sender, receiver = await self.pair(rate=0, chunk=1, queue=96, keepalive=0.05, idle_timeout=3)
+        await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
+        loop = asyncio.get_running_loop()
+        drop_updates = False
+
+        def forward(send, packet, target):
+            loop.call_soon(receiver.datagram_received, packet, receiver.remote)
+
+        def reply(send, packet, target):
+            kind = r.HEADER.unpack_from(packet)[1]
+            if kind != r.ACK or not drop_updates:
+                loop.call_soon(sender.datagram_received, packet, sender.remote)
+
+        async def wait_until(condition):
+            while not condition():
+                await asyncio.sleep(0.01)
+
+        sender.send_hook, receiver.send_hook = forward, reply
+        payload = bytes(range(176))
+        await sender.write(payload[:96])
+        await asyncio.wait_for(wait_until(lambda: sender.peer_ack == 96), 3)
+        sender.cwnd = 96
+        await sender.write(payload[96:])
+        await asyncio.wait_for(wait_until(lambda: len(receiver.reorder) == 80 and sender.peer_paused), 3)
+        self.assertGreater(len(receiver.reorder), r.SACK_SPAN)
+        self.assertTrue(sender.pending)
+        retries = sender.retransmissions
+        await asyncio.sleep(0.35)
+        self.assertEqual(sender.retransmissions, retries)
+        drop_updates = True
+        received = bytearray()
+        for _ in payload:
+            received.extend(await asyncio.wait_for(receiver.read(), 2))
+        self.assertEqual(received, payload)
+        await asyncio.wait_for(wait_until(lambda: not sender.peer_paused and not sender.pending), 2)
+        drop_updates = False
+        await sender.write(b"!")
+        self.assertEqual(await asyncio.wait_for(receiver.read(), 2), b"!")
+
     async def test_hello_negotiates_the_smaller_chunk_and_window(self):
         keys = (b"k" * 32, b"k" * 32)
         endpoints = [self.stack.enter_context(n.Endpoint()) for _ in range(2)]
@@ -316,6 +356,29 @@ class ForwardingTests(unittest.IsolatedAsyncioTestCase):
         finally:
             server.close()
             await server.wait_closed()
+
+    async def test_path_loss_closes_live_tcp_stream_before_waiting_for_listener(self):
+        _, client = await self.tunnels()
+
+        async def wait_for_open():
+            while not client.streams:
+                await asyncio.sleep(0.01)
+            await next(iter(client.streams.values())).opened.wait()
+
+        reader, writer = await asyncio.open_connection(*client.listen)
+        try:
+            await asyncio.wait_for(wait_for_open(), 3)
+            self.tasks[0].cancel()
+            await asyncio.gather(self.tasks[0], return_exceptions=True)
+            await asyncio.wait([self.tasks[1]], timeout=6)
+            self.assertTrue(self.tasks[1].done())
+            self.assertIsNotNone(client.error)
+            self.assertFalse(client.streams)
+            self.assertFalse(client.listener.is_serving())
+            with contextlib.suppress(ConnectionError):
+                self.assertEqual(await asyncio.wait_for(reader.read(1), 1), b"")
+        finally:
+            await t.close_writer(writer)
 
     async def test_refused_target_closes_only_that_stream(self):
         # A bound but non-listening TCP socket deterministically refuses connect.

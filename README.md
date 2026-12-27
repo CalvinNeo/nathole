@@ -5,7 +5,7 @@ for supervised peers, automatic reconnection, and the JSON control interface.
 
 **WebDAV / TCP 持续转发：** 部署见 [TUNNEL.md](TUNNEL.md)。使用 `nat4_tunnel.py serve/connect`，支持保活、可靠传输、双向 TLS 和并发 TCP 连接；需要项目根目录中的三个程序文件。下文介绍可独立运行的单文件打洞实验。
 
-**NAT 类型判定：** `nat4_demo.py natprobe --server 203.0.113.10:40000` 通过协调器的三个 UDP 探测端点判断本机 NAT 的映射和过滤行为，输出 `mapping=stable|sequential|irregular|multi-ip`、`filtering=full-cone|address-restricted-or-full-cone|port-restricted|unknown` 和 `type=NAT1|NAT1/NAT2|NAT3|NAT4|unknown`。`nat4_tunnel.py serve/connect` 启动时也会在后台判定一次，并打印一行 `[<id>] NAT mapping=... filtering=... type=...`。过滤判定需要协调器支持 `N4 FILTER`（本版本起）；协调器可用 `--filter-ip` 指定第二个公网 IP，用来区分 full cone 和 address-restricted。三个探测端点在同一公网 IP 时，`stable` 只能说明目的端口不同不换映射，排除不了仅依赖目的 IP 的映射；用 `--probes` 指定跨公网 IP 的端点可以补上这一点。
+**NAT 类型判定：** `nat4_demo.py natprobe --server 203.0.113.10:40000` 通过协调器的三个 UDP 探测端点判断本机 NAT 的映射和过滤行为，输出 `mapping=stable|sequential|irregular|multi-ip`、`filtering=full-cone|address-restricted-or-full-cone|port-restricted|unknown` 和 `type=NAT1|NAT1/NAT2|NAT3|NAT4|unknown`。`nat4_tunnel.py serve/connect` 复用打洞成功那一轮的映射样本，等双方验证通路后才在后台探测过滤行为，避免额外探测占用预测端口。结果打印为 `[<id>] NAT mapping=... filtering=... type=...`。过滤判定需要协调器支持 `N4 FILTER`；协调器可用 `--filter-ip` 指定第二个公网 IP，用来区分 full cone 和 address-restricted。三个探测端点在同一公网 IP 时，`stable` 只能说明目的端口不同不换映射，排除不了仅依赖目的 IP 的映射；用 `--probes` 指定跨公网 IP 的端点可以补上这一点。
 
 **打洞实验只需要 `nat4_demo.py` 一个文件和 Python 3.8+，全部使用标准库。** 不需要 pip、虚拟环境或第三方包。服务器、客户端、本机 NAT 模拟器都在这个文件里。隧道所需的另外两个模块也只使用标准库；生成配对凭据时需要电脑上的 OpenSSL 命令。
 
@@ -74,7 +74,7 @@ Windows 上将上面命令的 `python3` 改为 `python`。两个客户端都需�
 python3 -u nat4_demo.py peer --server 203.0.113.10:40000 --room nas-test-2 --id alice --strategy fanout --fanout 32 --pps 200
 ```
 
-`--pps` 是所有 socket 合计的主动 PUNCH/PING 目标发送频率；ACK/PONG 回复另计。调度器使用小批次补偿系统定时精度，不无限补发积压。增大 fanout 需要更长轮次或更高发送频率，给每个 socket 留出至少三次数据往返的时间。
+`--pps` 是所有 socket 合计的主动 PUNCH/PING 目标发送频率；ACK/PONG 回复另计。每轮至少要能发出一个 PUNCH 和三个 PING，否则客户端会提示增大 `--pps` 或协调器的 `--round-ms`。fanout 模式为验证预留三次发送，必要时下调 socket 数量并打印实际值。发现有响应的 socket 后，优先向它发送三个 PING，不提高总发送频率。实际往返还需要时间，延迟高时应延长轮次。
 
 仅当你另有依据知道 NAT 的端口池时，才使用 `--port-min` 和 `--port-max` 缩小范围。默认 `1024–65535`。`--seed` 可复现客户端的端口猜测；省略则随机选种子，不读取或控制真实 NAT 的分配器。
 
@@ -97,7 +97,7 @@ python3 -u nat4_demo.py peer --server 203.0.113.10:40000 --room nas-test-2 --id 
 
 1. 探测公网 IP。每端在指定范围内猜测一个自己未来的公网接收端口，排除自己已知的探测映射端口。
 2. 经协调器交换两个猜测值。**这不是请求 NAT 映射指定端口**。
-3. 每端创建 `fanout` 个全新 UDP socket，全部向对端猜测的同一个公网端口发包。
+3. 每端最多创建 `fanout` 个全新 UDP socket，向对端猜测的同一个公网端口发包。
 4. 如果 A 的某个 socket 恰好映射为 A 猜的端口，B 也有 socket 恰好映射为 B 猜的端口，就形成严格过滤允许的相互匹配通路。
 5. 选中收到真实数据回包的 socket；其他 socket 不构成成功证据。
 

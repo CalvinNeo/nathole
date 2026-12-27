@@ -285,11 +285,13 @@ class Stream:
         others = [t for t in self.tasks if t is not own_task]
         for task in others:
             task.cancel()
-        await asyncio.gather(*others, return_exceptions=True)
-        if self.writer:
-            if abort:
-                self.writer.transport.abort()
-            await close_writer(self.writer)
+        try:
+            await asyncio.gather(*others, return_exceptions=True)
+        finally:
+            if self.writer:
+                if abort:
+                    self.writer.transport.abort()
+                await close_writer(self.writer)
 
 
 class Multiplexer:
@@ -433,12 +435,13 @@ class Multiplexer:
         self.closed = True
         if self.listener:
             self.listener.close()
-            await self.listener.wait_closed()
-        for stream in list(self.streams.values()):
-            await stream.close(abort=True)
         for task in self.tasks:
             task.cancel()
         await asyncio.gather(*self.tasks, return_exceptions=True)
+        await asyncio.gather(*(stream.close(abort=True) for stream in list(self.streams.values())))
+        if self.listener:
+            with contextlib.suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.listener.wait_closed(), 1)
 
 
 async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, secret, context,
@@ -567,10 +570,10 @@ def main(argv=None):
                                    chunk=args.chunk, window=args.window, queue=args.queue,
                                    credit=args.credit))
 
-        def start_nat_report(probes):
+        def start_nat_report(observer, samples):
             def report():
                 try:
-                    value = n.nat_behavior(cfg.server, probes)
+                    value = n.nat_behavior_from_samples(observer, samples)
                 except (OSError, ValueError):
                     n.log("[{}] NAT mapping=unknown filtering=unknown type=unknown".format(args.id))
                     return
@@ -578,10 +581,9 @@ def main(argv=None):
                     args.id, value["mapping"], value["filtering"], value["type"],
                     ",".join(n.addr_text(sample) for sample in value["samples"])))
 
-            # Classify the local NAT in the background so pairing is not delayed.
             threading.Thread(target=report, name="nat-probe", daemon=True).start()
 
-        result = n.run_peer(cfg, on_connected=connected, on_probes=start_nat_report)
+        result = n.run_peer(cfg, on_connected=connected, on_samples=start_nat_report)
         return 0 if result.connected else 2
     except KeyboardInterrupt:
         return 130

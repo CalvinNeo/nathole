@@ -173,6 +173,47 @@ class NatSemanticsTests(unittest.TestCase):
 
 
 class ProofTests(unittest.TestCase):
+    def test_fanout_reserves_verification_budget(self):
+        config = n.PeerConfig(("127.0.0.1", 1), "room", "client", "fanout", 512, 200)
+        self.assertEqual(n.round_sockets(config, 1500), 297)
+        self.assertEqual(n.round_sockets(replace(config, pps=10), 400), 1)
+        with self.assertRaisesRegex(ValueError, "--pps"):
+            n.round_sockets(replace(config, pps=2), 1500)
+
+    def test_fanout_prioritizes_the_only_responsive_socket(self):
+        with ExitStack() as stack:
+            responder = stack.enter_context(n.udp_bind(("127.0.0.1", 0)))
+            responder.settimeout(0.1)
+            target = responder.getsockname()
+            config = n.PeerConfig(target, "room", "client", "fanout", 128, 200)
+            endpoints = [stack.enter_context(n.Endpoint()) for _ in range(config.fanout)]
+            candidate = endpoints[-1].sock.getsockname()
+            stop = threading.Event()
+
+            def respond():
+                peer = replace(config, id="nas")
+                state = n.SocketState()
+                while not stop.is_set():
+                    try:
+                        packet, source = responder.recvfrom(2048)
+                    except socket.timeout:
+                        continue
+                    if source[1] == candidate[1]:
+                        reply = state.receive(packet.decode("ascii"), source, peer, "session", "client", 0,
+                                              time.monotonic())
+                        if reply:
+                            responder.sendto(reply.encode("ascii"), source)
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(respond)
+                try:
+                    result = n.punch(config, endpoints, target, "session", "nas", 0, 1.5)
+                finally:
+                    stop.set()
+                future.result(timeout=2)
+            self.assertEqual(result.local, candidate)
+            self.assertGreaterEqual(result.pongs, 3)
+
     def test_replayed_wrong_payload_or_out_of_context_pongs_are_not_counted(self):
         cfg = n.PeerConfig(("127.0.0.1", 1), "room", "alice")
         remote = ("127.0.0.1", 20000)
@@ -247,6 +288,25 @@ class LabTests(unittest.TestCase):
 
 
 class NatBehaviorTests(unittest.TestCase):
+    def test_tunnel_diagnostics_reuse_the_verified_round_samples(self):
+        with n.Server(("127.0.0.1", 0), n.ServerConfig(rounds=1, round_ms=350)) as server:
+            client = n.PeerConfig(server.address, "room", "client")
+            reports = []
+
+            def observe(observer, samples):
+                self.assertEqual(server.probe_replies, 6)
+                reports.append(n.nat_behavior_from_samples(observer, samples))
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                other = pool.submit(n.run_peer, replace(client, id="nas"))
+                result = n.run_peer(client, on_samples=observe)
+                self.assertTrue(other.result(timeout=5).connected)
+            self.assertTrue(result.connected)
+            self.assertEqual(len(reports), 1)
+            self.assertEqual(reports[0]["samples"], [("127.0.0.1", result.attempt.local[1])] * 3)
+            self.assertEqual(reports[0]["mapping"], "stable")
+            self.assertEqual(server.probe_replies, 7)
+
     def test_classify_mapping_labels(self):
         same = "203.0.113.5"
         self.assertEqual(n.classify_mapping([(same, 4000), (same, 4000), (same, 4000)]), "stable")

@@ -14,6 +14,7 @@ import socket
 import sys
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
@@ -21,6 +22,7 @@ from typing import Dict, List, Optional, Tuple
 
 Address = Tuple[str, int]
 MASK64 = (1 << 64) - 1
+REQUIRED_PONGS = 3
 CASES = ("predict", "random-small", "random-full", "predict-on-random")
 _print_lock = threading.Lock()
 
@@ -298,7 +300,11 @@ def nat_behavior(server, probes=None, timeout=3.0):
         samples = []
     finally:
         endpoint.close()
-    mapping, other_port, other_ip = filter_probe(targets[0], timeout)
+    return nat_behavior_from_samples(targets[0], samples, timeout)
+
+
+def nat_behavior_from_samples(observer, samples, timeout=3.0):
+    mapping, other_port, other_ip = filter_probe(observer, timeout)
     if mapping is None:
         filtering = "unknown"
     elif other_ip:
@@ -533,7 +539,7 @@ class Server(Managed):
             a.send("GO " + addr_text(bp))
             b.send("GO " + addr_text(ap))
             ac, bc = self._result(a), self._result(b)
-            if ac >= 3 and bc >= 3:
+            if ac >= REQUIRED_PONGS and bc >= REQUIRED_PONGS:
                 a.send("DONE OK")
                 b.send("DONE OK")
                 return
@@ -636,8 +642,16 @@ class SocketState:
         return None
 
 
+def round_sockets(cfg, round_ms):
+    budget = (cfg.pps * round_ms + 999) // 1000
+    if budget <= REQUIRED_PONGS:
+        raise ValueError("round too short for one PUNCH and three PINGs; increase --pps or --round-ms")
+    return min(cfg.fanout, budget - REQUIRED_PONGS) if cfg.strategy == "fanout" else 1
+
+
 def punch(cfg, endpoints, target, session, other, r, duration):
     states = [SocketState() for _ in endpoints]
+    checks = deque()
     started = time.monotonic()
     deadline, next_send, cursor = started + duration, started, 0
     with selectors.DefaultSelector() as selector:
@@ -650,16 +664,20 @@ def punch(cfg, endpoints, target, session, other, r, duration):
             next_send = max(next_send, now - 0.02)
             sent_count = 0
             while now >= next_send and sent_count < 32:
-                state = states[cursor]
+                if checks:
+                    index = checks.popleft()
+                else:
+                    index = cursor
+                    cursor = (cursor + 1) % len(endpoints)
+                state = states[index]
                 kind, dest, body = "PUNCH", target, "probe"
                 if state.remote:
                     state.seq += 1
                     state.pending = {n: t for n, t in state.pending.items() if now - t < 5}
                     state.pending[state.seq] = now
                     kind, dest, body = "PING", state.remote, "hello-from-" + cfg.id
-                endpoints[cursor].send(Packet(kind, session, cfg.room, cfg.id, r,
-                                              state.nonce, state.seq, body).encode(), dest)
-                cursor = (cursor + 1) % len(endpoints)
+                endpoints[index].send(Packet(kind, session, cfg.room, cfg.id, r,
+                                             state.nonce, state.seq, body).encode(), dest)
                 next_send += 1.0 / cfg.pps
                 sent_count += 1
             for key, _ in selector.select(max(0, min(next_send, deadline) - time.monotonic())):
@@ -671,10 +689,13 @@ def punch(cfg, endpoints, target, session, other, r, duration):
                         break
                     text, source = item
                     before = state.pongs
+                    had_remote = state.remote is not None
                     response = state.receive(text, source, cfg, session, other, r, time.monotonic())
                     if response:
                         endpoint.send(response, source)
-                    if before < 3 <= state.pongs:
+                    if not had_remote and state.remote is not None and len(states) > 1:
+                        checks.extend([i] * REQUIRED_PONGS)
+                    if before < REQUIRED_PONGS <= state.pongs:
                         log("[{}] VERIFIED round={} local={} remote={} payload=hello-from-{} round_trips=3".format(
                             cfg.id, r + 1, addr_text(endpoint.sock.getsockname()), addr_text(source), cfg.id))
     i = max(range(len(states)), key=lambda j: states[j].pongs)
@@ -683,7 +704,7 @@ def punch(cfg, endpoints, target, session, other, r, duration):
                    best.total_rtt * 1000 / best.pongs if best.pongs else 0.0)
 
 
-def run_peer(cfg, on_connected=None, on_probes=None):
+def run_peer(cfg, on_connected=None, on_probes=None, *, on_samples=None):
     if (not valid_label(cfg.room) or not valid_label(cfg.id) or len(cfg.id) > 32
             or cfg.strategy not in ("predict", "fanout") or not 1 <= cfg.fanout <= 512
             or not 1 <= cfg.pps <= 2000 or not 1 <= cfg.port_low <= cfg.port_high - 3
@@ -706,16 +727,22 @@ def run_peer(cfg, on_connected=None, on_probes=None):
         probes = cfg.probes or [address("{}:{}".format(cfg.server[0], p)) for p in f[6].split(",")]
         if len(probes) != 3 or len(set(probes)) != 3:
             raise ValueError("provide exactly three distinct IPv4 probe endpoints")
-        if on_probes is not None:
-            on_probes(probes)
+        sockets = round_sockets(cfg, round_ms)
+        if cfg.strategy == "fanout" and sockets < cfg.fanout:
+            log("[{}] limiting fanout to {} sockets for {} pps and {} ms".format(
+                cfg.id, sockets, cfg.pps, round_ms))
         rng, last, expected_round = Rng(cfg.seed), Attempt(), 0
         while True:
             line = control.recv()
             if line in ("DONE OK", "DONE MISS"):
-                connected = line == "DONE OK" and last.pongs >= 3
+                connected = line == "DONE OK" and last.pongs >= REQUIRED_PONGS
                 log("[{}] {} pongs={} remote={} mean_rtt_ms={:.3f}".format(
                     cfg.id, "DIRECT_OK" if connected else "NO_DIRECT_PATH", last.pongs,
                     addr_text(last.remote) if last.remote else "none", last.mean_rtt_ms))
+                if connected and on_probes is not None:
+                    on_probes(probes)
+                if connected and on_samples is not None:
+                    on_samples(probes[0], samples)
                 if connected and on_connected is not None:
                     chosen = next(e for e in endpoints if e.sock.getsockname() == last.local)
                     control.close()
@@ -746,7 +773,7 @@ def run_peer(cfg, on_connected=None, on_probes=None):
                 while any(s[1] == port for s in samples):
                     port = rng.port(cfg.port_low, cfg.port_high)
                 offered = (samples[2][0], port)
-                endpoints = [live_round.enter_context(Endpoint(cfg.gateway)) for _ in range(cfg.fanout)]
+                endpoints = [live_round.enter_context(Endpoint(cfg.gateway)) for _ in range(sockets)]
             sample_text = ",".join(addr_text(s) for s in samples)
             log("[{}] round={} samples=[{}] {} strategy={} advertised={} sockets={}".format(
                 cfg.id, r + 1, sample_text, label, cfg.strategy, addr_text(offered), len(endpoints)))
