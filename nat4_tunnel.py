@@ -10,6 +10,7 @@ import asyncio
 import contextlib
 import ipaddress
 import json
+import os
 from pathlib import Path
 import secrets
 import shutil
@@ -451,21 +452,22 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
     bridge = TLSBridge(channel)
     mux = None
     task = None
-    reporter = None
+
+    def report_stats():
+        values = channel.stats()
+        values.update(credit_limit=CREDIT_LIMIT, block=BLOCK, max_streams=MAX_STREAMS,
+                      stats_interval=STATS_INTERVAL, worker_pid=os.getpid())
+        n.log("[transport] stats " + " ".join(
+            "{}={}".format(name, value) for name, value in values.items()))
+
+    async def report():
+        while True:
+            await asyncio.sleep(STATS_INTERVAL)
+            report_stats()
+
+    reporter = asyncio.create_task(report())
     try:
         await channel.wait_ready()
-
-        async def report():
-            # A supervisor or the local browser parses this line for link diagnostics.
-            while True:
-                await asyncio.sleep(STATS_INTERVAL)
-                values = dict(channel.stats())
-                values.update(credit_limit=CREDIT_LIMIT, block=BLOCK, max_streams=MAX_STREAMS,
-                              stats_interval=STATS_INTERVAL)
-                n.log("[transport] stats " + " ".join(
-                    "{}={}".format(name, value) for name, value in values.items()))
-
-        reporter = asyncio.create_task(report())
         reader, writer = await bridge.start(context, is_server, max(CREDIT_LIMIT, channel.rx_credit))
         mux = Multiplexer(reader, writer, is_server, target, listen,
                           send_credit=channel.tx_credit, receive_credit=channel.rx_credit)
@@ -478,9 +480,8 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
                 on_ready(mux)
         await task
     finally:
-        if reporter:
-            reporter.cancel()
-            await asyncio.gather(reporter, return_exceptions=True)
+        reporter.cancel()
+        await asyncio.gather(reporter, return_exceptions=True)
         if task:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
@@ -488,6 +489,7 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
             await mux.close()
         await bridge.close()
         await channel.close()
+        report_stats()
         n.log("[tunnel] closed sent_bytes={} received_bytes={} retransmissions={}".format(
             channel.sent_bytes, channel.received_bytes, channel.retransmissions))
 

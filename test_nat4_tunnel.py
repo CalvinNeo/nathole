@@ -22,6 +22,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import ExitStack
+from unittest.mock import patch
 
 import nat4_demo as n
 import nat4_rudp as r
@@ -174,6 +175,45 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         results = await asyncio.gather(a.wait_ready(0.5), b.wait_ready(0.5), return_exceptions=True)
         self.assertTrue(all(isinstance(x, TimeoutError) for x in results))
         self.assertFalse(a.ready.is_set() or b.ready.is_set())
+        for channel in self.channels:
+            stats = channel.stats()
+            self.assertGreater(stats["hmac_checks"], 0)
+            self.assertEqual(stats["hmac_failures"], stats["hmac_checks"])
+            self.assertEqual(stats["rejected"], stats["hmac_failures"])
+
+    async def test_hmac_counters_distinguish_replays_and_precheck_drops(self):
+        sender, receiver = await self.pair()
+        await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
+        packets = []
+        sender.send_hook = lambda send, packet, target: packets.append(packet)
+        sender._send(r.PING)
+        packet, = packets
+        before = receiver.stats()
+        receiver.datagram_received(packet, ("127.0.0.1", 0))
+        receiver.datagram_received(b"short", receiver.remote)
+        receiver.datagram_received(packet, receiver.remote)
+        receiver.datagram_received(packet, receiver.remote)
+        after = receiver.stats()
+        self.assertEqual(after["hmac_checks"], before["hmac_checks"] + 2)
+        self.assertEqual(after["hmac_failures"], 0)
+        self.assertEqual(after["rejected"], before["rejected"] + 1)
+
+    async def test_short_failed_handshake_still_reports_hmac_failures(self):
+        endpoints = [self.stack.enter_context(n.Endpoint()) for _ in range(2)]
+        lines = []
+        with patch.object(n, "log", lines.append):
+            results = await asyncio.gather(
+                t.run_tunnel(endpoints[0], loopback_address(endpoints[1]), "test", "nas", "pc",
+                             True, b"a" * 32, None, keepalive=0.05, idle_timeout=0.3),
+                t.run_tunnel(endpoints[1], loopback_address(endpoints[0]), "test", "pc", "nas",
+                             False, b"b" * 32, None, keepalive=0.05, idle_timeout=0.3),
+                return_exceptions=True)
+        self.assertTrue(all(isinstance(error, ConnectionError) for error in results), results)
+        reports = [line for line in lines if line.startswith("[transport] stats ")]
+        self.assertEqual(len(reports), 2)
+        for line in reports:
+            self.assertRegex(line, r"hmac_failures=[1-9]\d*")
+            self.assertIn("worker_pid=%d" % os.getpid(), line)
 
     async def test_lost_peer_times_out_instead_of_leaving_a_hung_stream(self):
         a, b = await self.pair(keepalive=0.05, idle_timeout=0.5)

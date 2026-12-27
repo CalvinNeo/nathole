@@ -99,6 +99,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.token_time = self.last_rx
         self.retransmissions = self.sent_bytes = self.received_bytes = 0
         self.data_packets = 0
+        self.hmac_checks = self.hmac_failures = 0
         self.rejected = 0
 
     def connection_made(self, transport):
@@ -193,7 +194,9 @@ class ReliableUDP(asyncio.DatagramProtocol):
         if source != self.remote or not HEADER.size + 32 <= len(packet) <= HEADER.size + self.rx_chunk + 32:
             return
         body, signature = packet[:-32], packet[-32:]
+        self.hmac_checks += 1
         if not hmac.compare_digest(hmac.new(self.rx_key, body, "sha256").digest(), signature):
+            self.hmac_failures += 1
             self.rejected += 1
             return
         magic, kind, tag, number, seq, ack, mask = HEADER.unpack(body[:HEADER.size])
@@ -367,6 +370,8 @@ class ReliableUDP(asyncio.DatagramProtocol):
             "tx_queue": self.tx_queue.qsize(),
             "rx_queue": self.rx_queue.qsize(),
             "reorder": len(self.reorder),
+            "hmac_checks": self.hmac_checks,
+            "hmac_failures": self.hmac_failures,
             "rejected": self.rejected,
         }
 

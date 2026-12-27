@@ -143,6 +143,8 @@ curl --connect-to nas.example.com:5006:127.0.0.1:18080 -u YOUR_WEBDAV_USERNAME -
 
 ## 常见日志
 
+`[transport] stats` 在 UDP 认证期间和建连后每两秒输出一次，隧道退出前再输出一次。`hmac_failures / hmac_checks` 是本次隧道接收端的累计 HMAC 失败率，包含握手、数据和控制包。来源或长度不符、未进入校验的包不计入分母。通过 HMAC 但被判为重复的包只增加校验次数和 `rejected`，不增加失败次数。没有校验样本时失败率无定义。`worker_pid` 用于区分同一服务的不同隧道进程。
+
 | 日志 | 含义 / 处理 |
 |---|---|
 | `waiting for the second peer` | 启动另一端，核对同一 room 和不同 id |
