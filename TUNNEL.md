@@ -145,6 +145,12 @@ curl --connect-to nas.example.com:5006:127.0.0.1:18080 -u YOUR_WEBDAV_USERNAME -
 
 `[transport] stats` 在 UDP 认证期间和建连后每两秒输出一次，隧道退出前再输出一次。`hmac_failures / hmac_checks` 是本次隧道接收端的累计 HMAC 失败率，包含握手、数据和控制包。来源或长度不符、未进入校验的包不计入分母。通过 HMAC 但被判为重复的包只增加校验次数和 `rejected`，不增加失败次数。没有校验样本时失败率无定义。`worker_pid` 用于区分同一服务的不同隧道进程。
 
+以下性能指标按本次上报区间统计，不按文件累计。两端单独采样，排查吞吐时先看发送文件的一端。
+
+- `worker_cpu_percent` 按进程 CPU 时间与实际经过时间计算，100% 表示占用一个逻辑核心。`tx_pps`、`rx_pps` 分别为每秒发出的 UDP 包数和进入 HMAC 校验的入站包数，含控制包，不是打洞参数 `--pps`。
+- UDP 认证后约每 50 毫秒采样一次，`send_samples` 是实际样本数。对下一份待发数据，按顺序取首个符合的状态：队列空 `send_empty_pct`、对端接收暂停 `send_paused_pct`、协商窗口已满 `send_window_pct`、拥塞窗口已满 `send_cwnd_pct`、等待限速额度 `send_rate_pct`、可发送 `send_ready_pct`。各项为样本百分比，非精确阻塞时长；没有样本时省略。`peer_paused` 是上报瞬间的状态。
+- `stream_credit_pct` 单独统计至少一条尚未发完的流额度为零的样本百分比，可与上述任一状态重叠。若发送队列已满且 CPU 接近单核上限，单独增加额度未必能提速。若 CPU 有余量且窗口经常满，再结合 `srtt_ms` 和重传次数判断。
+
 | 日志 | 含义 / 处理 |
 |---|---|
 | `waiting for the second peer` | 启动另一端，核对同一 room 和不同 id |

@@ -20,6 +20,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 import nat4_demo as n
 import nat4_rudp as rudp
@@ -34,6 +35,7 @@ CREDIT_LIMIT = rudp.CREDIT_LIMIT
 MAX_STREAMS = 16
 # Interval of the periodic [transport] stats line that reports congestion state.
 STATS_INTERVAL = 2.0
+SAMPLE_INTERVAL = 0.05
 
 
 def find_openssl(explicit=None):
@@ -445,16 +447,58 @@ class Multiplexer:
                 await asyncio.wait_for(self.listener.wait_closed(), 1)
 
 
+class TunnelSampler:
+    """Measure one worker without adding clocks or logging to the per-packet path."""
+
+    def __init__(self, channel):
+        self.channel = channel
+        self.started = time.monotonic()
+        self.cpu = time.process_time()
+        self.sent = channel.packet_no
+        self.checked = channel.hmac_checks
+        self.states = dict.fromkeys(("empty", "paused", "window", "cwnd", "rate", "ready"), 0)
+        self.no_credit = 0
+
+    def sample(self, mux):
+        if not self.channel.ready.is_set():
+            return
+        self.states[self.channel.send_state()] += 1
+        if mux and any(not stream.tx_fin and not stream.credit for stream in mux.streams.values()):
+            self.no_credit += 1
+
+    def collect(self):
+        now, cpu = time.monotonic(), time.process_time()
+        elapsed = now - self.started
+        values = {}
+        if elapsed > 0:
+            values["worker_cpu_percent"] = round(100 * (cpu - self.cpu) / elapsed, 1)
+            values["tx_pps"] = round((self.channel.packet_no - self.sent) / elapsed)
+            values["rx_pps"] = round((self.channel.hmac_checks - self.checked) / elapsed)
+        samples = sum(self.states.values())
+        if samples:
+            values["send_samples"] = samples
+            for state, count in self.states.items():
+                values["send_" + state + "_pct"] = round(100 * count / samples, 1)
+                self.states[state] = 0
+            values["stream_credit_pct"] = round(100 * self.no_credit / samples, 1)
+            self.no_credit = 0
+        self.started, self.cpu = now, cpu
+        self.sent, self.checked = self.channel.packet_no, self.channel.hmac_checks
+        return values
+
+
 async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, secret, context,
                      target=None, listen=("127.0.0.1", 18080), on_ready=None, **transport_options):
     channel = await rudp.attach(endpoint, remote, session, own_id, other_id, secret, is_server,
                                 **transport_options)
     bridge = TLSBridge(channel)
+    sampler = TunnelSampler(channel)
     mux = None
     task = None
 
     def report_stats():
         values = channel.stats()
+        values.update(sampler.collect())
         values.update(credit_limit=CREDIT_LIMIT, block=BLOCK, max_streams=MAX_STREAMS,
                       stats_interval=STATS_INTERVAL, worker_pid=os.getpid())
         n.log("[transport] stats " + " ".join(
@@ -462,8 +506,10 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
 
     async def report():
         while True:
-            await asyncio.sleep(STATS_INTERVAL)
-            report_stats()
+            await asyncio.sleep(SAMPLE_INTERVAL)
+            sampler.sample(mux)
+            if time.monotonic() - sampler.started >= STATS_INTERVAL:
+                report_stats()
 
     reporter = asyncio.create_task(report())
     try:

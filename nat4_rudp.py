@@ -337,6 +337,20 @@ class ReliableUDP(asyncio.DatagramProtocol):
         except Exception as error:
             self.fail(error)
 
+    def send_state(self):
+        """Describe the first constraint on sending the next queued data packet."""
+        if self.tx_queue.empty():
+            return "empty"
+        if self.peer_paused:
+            return "paused"
+        if self.tx_next >= self.peer_ack + self.tx_window:
+            return "window"
+        if len(self.pending) >= int(self.cwnd):
+            return "cwnd"
+        if self.rate > 0 and self.tokens < CHUNK:
+            return "rate"
+        return "ready"
+
     def stats(self):
         """Current congestion, queue and counter state for periodic diagnostics."""
         return {

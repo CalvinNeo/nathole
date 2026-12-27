@@ -57,6 +57,55 @@ def loopback_address(endpoint):
     return "127.0.0.1", endpoint.sock.getsockname()[1]
 
 
+class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
+    async def test_send_samples_classify_queued_data_and_reset_each_interval(self):
+        channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
+        sampler = t.TunnelSampler(channel)
+        mux = t.Multiplexer(None, None, True)
+        stream = t.Stream(mux, 1)
+        mux.streams[1] = stream
+        sampler.sample(mux)
+        self.assertNotIn("send_samples", sampler.collect())
+        channel.ready.set()
+        sampler.sample(mux)
+        channel.tx_queue.put_nowait(b"data")
+        sampler.sample(mux)
+        channel.tokens = 0
+        sampler.sample(mux)
+        channel.pending = dict.fromkeys(range(int(channel.cwnd)))
+        sampler.sample(mux)
+        channel.tx_next = channel.tx_window
+        stream.credit = 0
+        sampler.sample(mux)
+        channel.peer_paused = True
+        sampler.sample(mux)
+        values = sampler.collect()
+        self.assertEqual(values["send_samples"], 6)
+        for state in ("empty", "ready", "rate", "cwnd", "window", "paused"):
+            self.assertEqual(values["send_" + state + "_pct"], 16.7)
+        self.assertEqual(values["stream_credit_pct"], 33.3)
+        stream.tx_fin = True
+        sampler.sample(mux)
+        values = sampler.collect()
+        self.assertEqual(values["send_samples"], 1)
+        self.assertEqual(values["send_paused_pct"], 100)
+        self.assertEqual(values["send_window_pct"], 0)
+        self.assertEqual(values["stream_credit_pct"], 0)
+
+    async def test_worker_cpu_and_packet_rates_use_actual_elapsed_time(self):
+        channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
+        with patch.object(t, "time") as clock:
+            clock.monotonic.side_effect = [10, 14, 15]
+            clock.process_time.side_effect = [1, 4, 4.5]
+            sampler = t.TunnelSampler(channel)
+            channel.packet_no, channel.hmac_checks = 400, 360
+            first = sampler.collect()
+            channel.packet_no += 3
+            second = sampler.collect()
+        self.assertEqual((first["worker_cpu_percent"], first["tx_pps"], first["rx_pps"]), (75, 100, 90))
+        self.assertEqual((second["worker_cpu_percent"], second["tx_pps"], second["rx_pps"]), (50, 3, 0))
+
+
 class TransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.stack = ExitStack()
