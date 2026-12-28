@@ -22,7 +22,7 @@ import tempfile
 import threading
 import unittest
 from contextlib import ExitStack
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import nat4_demo as n
 import nat4_rudp as r
@@ -114,6 +114,29 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((second["worker_cpu_percent"], second["tx_pps"], second["rx_pps"]), (50, 3, 0))
 
 
+class MultiplexerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_full_send_queue_wakes_on_drain_and_close(self):
+        writer = Mock()
+        writer.drain = asyncio.Event().wait
+        mux = t.Multiplexer(None, writer, True)
+        mux.outgoing = asyncio.Queue(1)
+        await mux.send(t.DATA, 1, b"first")
+        second = asyncio.create_task(mux.send(t.DATA, 1, b"second"))
+        await asyncio.sleep(0)
+        self.assertFalse(second.done())
+        mux.tasks.append(asyncio.create_task(mux._write()))
+        try:
+            await asyncio.wait_for(second, 1)
+            writer.write.assert_called_once_with(t.FRAME.pack(t.DATA, 1, 5) + b"first")
+            third = asyncio.create_task(mux.send(t.DATA, 1, b"third"))
+            await asyncio.sleep(0)
+            self.assertFalse(third.done())
+        finally:
+            await mux.close()
+        with self.assertRaisesRegex(ConnectionError, "multiplexer closed"):
+            await asyncio.wait_for(third, 1)
+
+
 class TransportTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.stack = ExitStack()
@@ -134,6 +157,143 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.channels.append(await r.attach(endpoints[i], remotes[i], "test-session", str(i), str(1 - i),
                                                 keys[i], i == 0, send_hook=hooks[i], **options))
         return self.channels
+
+    async def test_bounded_burst_acks_each_packet_before_reading_the_next(self):
+        sender, receiver = await self.pair(rate=0)
+        await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
+        packets, replies = [], []
+        sender.send_hook = lambda send, packet, target: packets.append(packet)
+        receiver.send_hook = lambda send, packet, target: replies.append(r.HEADER.unpack_from(packet)[5])
+        payload = bytes(range(r.IO_BATCH + 2))
+        for seq in range(len(payload)):
+            sender._send(r.DATA, seq, payload[seq:seq + 1])
+
+        def next_packet(size):
+            self.assertEqual(len(replies), sock.recvfrom.call_count)
+            return packets[len(replies)], receiver.remote
+
+        receiver.wakeup.clear()
+        with patch.object(receiver, "_batch_socket") as sock:
+            sock.recvfrom.side_effect = next_packet
+            receiver.datagram_received(packets[0], receiver.remote)
+            self.assertEqual(sock.recvfrom.call_count, r.IO_BATCH - 1)
+        self.assertEqual(replies, list(range(1, r.IO_BATCH + 1)))
+        self.assertFalse(receiver.wakeup.is_set())
+        with patch.object(receiver, "_batch_socket", None):
+            for packet in packets[r.IO_BATCH:]:
+                receiver.datagram_received(packet, receiver.remote)
+        self.assertEqual(await receiver.read(coalesce=True), payload[:r.IO_BATCH])
+        self.assertEqual(await receiver.read(), payload[-2:-1])
+        self.assertEqual(await receiver.read(coalesce=True), payload[-1:])
+
+    async def test_burst_checks_authentication_replays_and_queue_capacity(self):
+        sender, receiver = await self.pair(rate=0, queue=2)
+        await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
+        packets, replies = [], []
+        sender.send_hook = lambda send, packet, target: packets.append(packet)
+        receiver.send_hook = lambda send, packet, target: replies.append(r.HEADER.unpack_from(packet)[5:])
+        for seq, data in enumerate((b"first", b"second", b"third")):
+            sender._send(r.DATA, seq, data)
+        first, second, third = packets
+        invalid = second[:-1] + bytes([second[-1] ^ 1])
+        before = receiver.hmac_checks
+        with patch.object(receiver, "_batch_socket") as sock:
+            sock.recvfrom.side_effect = [(packet, receiver.remote) for packet in (invalid, first, second, third)]
+            receiver.datagram_received(first, receiver.remote)
+            self.assertEqual(sock.recvfrom.call_count, 3)
+            self.assertEqual(receiver.hmac_checks - before, 4)
+            self.assertEqual((receiver.hmac_failures, receiver.rejected), (1, 2))
+            receiver.datagram_received(third, receiver.remote)
+            self.assertEqual(sock.recvfrom.call_count, 3)
+        self.assertEqual(replies, [(1, 0), (2, 0), (2, 1)])
+        self.assertEqual(await receiver.read(coalesce=True), b"firstsecond")
+        self.assertEqual(replies[-1], (3, 0))
+        self.assertEqual(await receiver.read(), b"third")
+
+    async def test_full_queue_resumes_at_low_water_and_failure_wakes_both_sides(self):
+        channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True,
+                                rate=0, queue=4, chunk=1)
+        await channel.write(b"abcd")
+        writer = asyncio.create_task(channel.write(b"e"))
+        await asyncio.sleep(0)
+        channel.cwnd = 1
+        channel._send_data(1.0)
+        await asyncio.sleep(0)
+        self.assertFalse(writer.done())
+        channel.cwnd = 2
+        channel._send_data(1.01)
+        await asyncio.wait_for(writer, 1)
+        self.assertEqual(channel.tx_queue.qsize(), 3)
+        await channel.write(b"f")
+        blocked = [asyncio.create_task(channel.read()), asyncio.create_task(channel.write(b"g"))]
+        await asyncio.sleep(0)
+        self.assertFalse(any(task.done() for task in blocked))
+        channel.fail(ConnectionError("test disconnect"))
+        for task in blocked:
+            with self.assertRaisesRegex(ConnectionError, "test disconnect"):
+                await asyncio.wait_for(task, 1)
+        self.assertEqual(channel.tx_queue.qsize(), 4)
+
+    async def test_lost_final_ack_retries_once_without_duplicate_delivery(self):
+        sender, receiver = await self.pair(rate=0)
+        await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
+        replies = []
+
+        def drop_first(send, packet, target):
+            header = r.HEADER.unpack_from(packet)
+            if header[1] == r.ACK:
+                replies.append(header[5])
+                if len(replies) == 1:
+                    return
+            send(packet, target)
+
+        receiver.send_hook = drop_first
+        payload = b"z" * r.CHUNK
+        await sender.write(payload)
+        self.assertEqual(await asyncio.wait_for(receiver.read(coalesce=True), 2), payload)
+        for attempt in range(200):
+            if not sender.pending:
+                break
+            await asyncio.sleep(0.01)
+        self.assertEqual((sender.peer_ack, sender.retransmissions, replies), (1, 1, [1, 1]))
+        self.assertTrue(receiver.rx_queue.empty())
+        self.assertEqual(receiver.received_bytes, len(payload))
+
+    async def test_duplicate_socket_fallback_and_cleanup(self):
+        channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
+        transport = Mock()
+        transport.get_extra_info.return_value.dup.side_effect = OSError("unavailable")
+        channel.connection_made(transport)
+        self.assertIsNone(channel._batch_socket)
+        await channel.close()
+        transport.close.assert_called_once_with()
+        sender, receiver = await self.pair(rate=0)
+        await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
+        duplicate = receiver._batch_socket
+        if duplicate is not None:
+            self.assertFalse(duplicate.getblocking())
+            self.assertEqual(duplicate.getsockname(), receiver.transport.get_extra_info("sockname"))
+        receiver.fail(ConnectionError("test disconnect"))
+        self.assertIsNone(receiver._batch_socket)
+        if duplicate is not None:
+            self.assertEqual(duplicate.fileno(), -1)
+
+    async def test_send_loop_reuses_and_cancels_one_timer(self):
+        channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
+        with patch.object(asyncio.get_running_loop(), "call_later") as schedule:
+            channel.runner = asyncio.create_task(channel._run())
+            try:
+                await asyncio.sleep(0)
+                for attempt in range(4):
+                    channel.wakeup.set()
+                    await asyncio.sleep(0)
+                schedule.assert_called_once()
+                schedule.call_args.args[1]()
+                await asyncio.sleep(0)
+                self.assertEqual(schedule.call_count, 2)
+            finally:
+                await channel.close()
+            schedule.return_value.cancel.assert_called_once_with()
 
     async def test_cumulative_and_selective_acks_only_count_new_confirmations(self):
         sender, receiver = await self.pair(rate=0)

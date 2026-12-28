@@ -6,9 +6,11 @@ Only the already-punched UDP socket is used. Python 3.8+, standard library.
 """
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import struct
+import sys
 import time
 from dataclasses import dataclass
 
@@ -21,6 +23,7 @@ DATA, ACK, HELLO, HELLO_ACK, PING, PONG = range(6)
 CHUNK = 1200
 WINDOW = 256
 QUEUE = 512
+IO_BATCH = 8
 # The selective-ack mask is one 64-bit header field, so only the first SACK_SPAN
 # packets after the cumulative acknowledgement are reported individually.
 SACK_SPAN = min(WINDOW, 64)
@@ -76,9 +79,12 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.rate, self.keepalive, self.idle_timeout = rate, keepalive, idle_timeout
         self.send_hook = send_hook  # Test-only deterministic loss/reorder injection.
         self.transport = None
+        self._batch_socket = None
         self.runner = None
         self.ready = asyncio.Event()
         self.wakeup = asyncio.Event()
+        self._readable = asyncio.Event()
+        self._writable = asyncio.Event()
         self.error = None
         self.tx_queue = asyncio.Queue(self.buffer)
         self.rx_queue = asyncio.Queue(self.buffer)
@@ -105,7 +111,19 @@ class ReliableUDP(asyncio.DatagramProtocol):
 
     def connection_made(self, transport):
         self.transport = transport
+        if sys.platform != "win32" and isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop):
+            try:
+                self._batch_socket = transport.get_extra_info("socket").dup()
+                self._batch_socket.setblocking(False)
+            except (AttributeError, NotImplementedError, OSError):
+                self._close_batch_socket()
         self.runner = asyncio.create_task(self._run())
+
+    def _close_batch_socket(self):
+        if self._batch_socket is not None:
+            with contextlib.suppress(OSError):
+                self._batch_socket.close()
+            self._batch_socket = None
 
     def connection_lost(self, error):
         self.fail(error or ConnectionError("UDP transport closed"))
@@ -120,6 +138,9 @@ class ReliableUDP(asyncio.DatagramProtocol):
         if self.error is None:
             self.error = error
             self.wakeup.set()
+            self._readable.set()
+            self._writable.set()
+            self._close_batch_socket()
 
     def _check(self):
         if self.error is not None:
@@ -183,8 +204,25 @@ class ReliableUDP(asyncio.DatagramProtocol):
         return True
 
     def datagram_received(self, packet, source):
-        if self.error:
+        if self.error is not None:
             return
+        self._receive_packet(packet, source)
+        sock = self._batch_socket
+        if sock is None:
+            return
+        for index in range(IO_BATCH - 1):
+            if self.error is not None or self.rx_queue.full() or self.transport.is_closing():
+                break
+            try:
+                packet, source = sock.recvfrom(65535)
+            except (BlockingIOError, InterruptedError):
+                break
+            except OSError as error:
+                self.error_received(error)
+                break
+            self._receive_packet(packet, source)
+
+    def _receive_packet(self, packet, source):
         if self.gateway:
             if source != self.gateway:
                 return
@@ -236,7 +274,9 @@ class ReliableUDP(asyncio.DatagramProtocol):
                 self.reorder.setdefault(seq, data)
                 self._flush_received()
             self._send(ACK)
-        self.wakeup.set()
+        if (kind in (HELLO, HELLO_ACK) or was_paused != self.peer_paused
+                or (not self.peer_paused and (not self.tx_queue.empty() or self.last_rx >= self._next_retry))):
+            self.wakeup.set()
 
     def _acknowledge(self, seq, was_paused):
         pending = self.pending.pop(seq, None)
@@ -258,6 +298,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
             self.rx_queue.put_nowait(chunk)
             self.received_bytes += len(chunk)
             self.rx_next += 1
+            self._readable.set()
 
     async def wait_ready(self, timeout=12):
         deadline = time.monotonic() + timeout
@@ -272,23 +313,30 @@ class ReliableUDP(asyncio.DatagramProtocol):
         for offset in range(0, len(data), self.tx_chunk):
             while self.tx_queue.full():
                 self._check()
-                await asyncio.sleep(0.01)
+                self._writable.clear()
+                await self._writable.wait()
             self._check()
             self.tx_queue.put_nowait(data[offset:offset + self.tx_chunk])
             self.wakeup.set()
 
-    async def read(self):
-        while True:
+    async def read(self, *, coalesce=False):
+        self._check()
+        while self.rx_queue.empty():
+            self._readable.clear()
+            await self._readable.wait()
             self._check()
-            try:
-                data = await asyncio.wait_for(self.rx_queue.get(), 0.2)
-                before = self.rx_next
-                self._flush_received()
-                if self.rx_next != before:
-                    self._send(ACK)
-                return data
-            except asyncio.TimeoutError:
-                pass
+        data = self.rx_queue.get_nowait()
+        if coalesce and not self.rx_queue.empty():
+            chunks = [data]
+            while len(chunks) < IO_BATCH and not self.rx_queue.empty():
+                chunks.append(self.rx_queue.get_nowait())
+            data = b"".join(chunks)
+        if self.reorder:
+            before = self.rx_next
+            self._flush_received()
+            if self.rx_next != before:
+                self._send(ACK)
+        return data
 
     def _retry_pending(self, now):
         next_retry = float("inf")
@@ -327,8 +375,18 @@ class ReliableUDP(asyncio.DatagramProtocol):
             self.tx_next += 1
             self.sent_bytes += len(data)
             self.tokens -= len(data)
+        if self.tx_queue.qsize() <= self.buffer // 2:
+            self._writable.set()
 
     async def _run(self):
+        loop = asyncio.get_running_loop()
+        timer = None
+
+        def tick():
+            nonlocal timer
+            timer = None
+            self.wakeup.set()
+
         try:
             hello_at = 0.0
             while self.error is None:
@@ -348,14 +406,16 @@ class ReliableUDP(asyncio.DatagramProtocol):
                 probe_interval = min(self.keepalive, 1.0) if self.peer_paused else self.keepalive
                 if self.ready.is_set() and now - self.last_tx >= probe_interval:
                     self._send(PING)
-                try:
-                    await asyncio.wait_for(self.wakeup.wait(), 0.01)
-                except asyncio.TimeoutError:
-                    pass
+                if timer is None:
+                    timer = loop.call_later(0.01, tick)
+                await self.wakeup.wait()
         except asyncio.CancelledError:
             pass
         except Exception as error:
             self.fail(error)
+        finally:
+            if timer is not None:
+                timer.cancel()
 
     def send_state(self):
         """Describe the first constraint on sending the next queued data packet."""

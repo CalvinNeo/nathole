@@ -160,7 +160,7 @@ class TLSBridge:
 
             async def inbound():
                 while True:
-                    data = await self.channel.read()
+                    data = await self.channel.read(coalesce=True)
                     self.raw_writer.write(data)
                     await self.raw_writer.drain()
 
@@ -310,6 +310,7 @@ class Multiplexer:
         self.next_sid = 1
         self.last_open = 0
         self.outgoing = asyncio.Queue(128)
+        self._send_space = asyncio.Event()
         self.tasks = []
         self.listener = None
         self.closed = False
@@ -320,7 +321,8 @@ class Multiplexer:
         while self.outgoing.full():
             if self.closed or self.error:
                 raise ConnectionError("multiplexer closed")
-            await asyncio.sleep(0.01)
+            self._send_space.clear()
+            await self._send_space.wait()
         if self.closed or self.error:
             raise ConnectionError("multiplexer closed")
         self.outgoing.put_nowait(FRAME.pack(kind, sid, len(payload)) + payload)
@@ -328,6 +330,7 @@ class Multiplexer:
     async def _write(self):
         while True:
             data = await self.outgoing.get()
+            self._send_space.set()
             self.writer.write(data)
             await self.writer.drain()
 
@@ -436,6 +439,7 @@ class Multiplexer:
         if self.closed:
             return
         self.closed = True
+        self._send_space.set()
         if self.listener:
             self.listener.close()
         for task in self.tasks:
