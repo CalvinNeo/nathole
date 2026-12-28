@@ -57,6 +57,14 @@ def loopback_address(endpoint):
     return "127.0.0.1", endpoint.sock.getsockname()[1]
 
 
+class TrackedPending(dict):
+    scans = 0
+
+    def items(self):
+        self.scans += 1
+        return super().items()
+
+
 class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
     async def test_send_samples_classify_queued_data_and_reset_each_interval(self):
         channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
@@ -126,6 +134,86 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.channels.append(await r.attach(endpoints[i], remotes[i], "test-session", str(i), str(1 - i),
                                                 keys[i], i == 0, send_hook=hooks[i], **options))
         return self.channels
+
+    async def test_cumulative_and_selective_acks_only_count_new_confirmations(self):
+        sender, receiver = await self.pair(rate=0)
+        await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
+        receiver.send_hook = lambda send, packet, target: sender.datagram_received(packet, sender.remote)
+        sender.tx_next = 68
+        sender.pending = TrackedPending((seq, r.Pending(b"data", sender.last_rx, 0.3))
+                                        for seq in range(sender.tx_next))
+
+        def acknowledge(ack, *selective):
+            receiver.rx_next = ack
+            receiver.reorder = dict.fromkeys(selective, b"data")
+            receiver._send(r.ACK)
+
+        acknowledge(1, 3, 64)
+        self.assertEqual(set(sender.pending), set(range(1, 68)) - {3, 64})
+        first = sender.cwnd, sender.srtt, sender.rttvar
+        acknowledge(1, 3, 64)
+        self.assertEqual((sender.cwnd, sender.srtt, sender.rttvar), first)
+        acknowledge(4, 6)
+        acknowledge(2, 2, 5)
+        self.assertEqual(sender.peer_ack, 4)
+        self.assertFalse(sender.peer_paused)
+        self.assertEqual(set(sender.pending), set(range(4, 68)) - {5, 6, 64})
+
+        acknowledge(4, 4)
+        self.assertTrue(sender.peer_paused)
+        timing = sender.srtt, sender.rttvar, sender.rto
+        acknowledge(8)
+        self.assertFalse(sender.peer_paused)
+        sender.pending[8].retries = 1
+        acknowledge(9)
+        self.assertEqual((sender.srtt, sender.rttvar, sender.rto), timing)
+        self.assertEqual(set(sender.pending), set(range(9, 68)) - {64})
+        expected = 4.0
+        for confirmation in range(10):
+            expected += 1 / expected
+        self.assertEqual(sender.cwnd, expected)
+        self.assertEqual(sender.pending.scans, 0)
+
+    async def test_retry_checks_follow_earlier_new_deadlines_and_backoff(self):
+        sender = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True, rate=0)
+        sender.pending = TrackedPending()
+        sender.rto = 1.0
+        await sender.write(b"first")
+        sender._send_data(10.0)
+        sender.rto = 0.125
+        await sender.write(b"second")
+        sender._send_data(10.125)
+        sender._send_data(10.2)
+        self.assertEqual(sender.pending.scans, 0)
+        with patch.object(sender, "_send") as send:
+            sender._send_data(10.25)
+            send.assert_called_once_with(r.DATA, 1, b"second")
+            self.assertEqual(sender.pending[1].timeout, 0.25)
+            sender._send_data(10.4)
+            self.assertEqual(sender.pending.scans, 1)
+            sender._send_data(10.5)
+            self.assertEqual(sender.pending[1].retries, 2)
+            sender._send_data(11.0)
+        self.assertEqual(sender.pending[0].retries, 1)
+        self.assertEqual(sender.pending[1].retries, 3)
+        self.assertEqual(sender.retransmissions, 4)
+
+    async def test_rate_limited_retries_share_one_window_reduction(self):
+        sender = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True, rate=4096)
+        sender.cwnd = 16.0
+        sender.rto = 0.25
+        await sender.write(b"x" * (2 * r.CHUNK))
+        sender._send_data(1.0)
+        sender.tokens = 0
+        sender._send_data(1.25)
+        self.assertEqual((sender.retransmissions, sender.cwnd), (0, 16.0))
+        sender.tokens = 4096
+        sender._send_data(2.25)
+        self.assertEqual((sender.retransmissions, sender.cwnd), (2, 8.0))
+        self.assertEqual(sender.tokens, 4096 - 2 * r.CHUNK)
+        sender.pending[0].retries = 10
+        with self.assertRaisesRegex(TimeoutError, "budget exhausted"):
+            sender._send_data(2.75)
 
     async def test_bidirectional_bytes_survive_loss_reorder_duplicates_and_backpressure(self):
         faults = (LossyWire(), LossyWire())

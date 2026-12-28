@@ -83,6 +83,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.tx_queue = asyncio.Queue(self.buffer)
         self.rx_queue = asyncio.Queue(self.buffer)
         self.pending = {}
+        self._next_retry = float("inf")
         self.reorder = {}
         self.tx_next = self.rx_next = self.peer_ack = 0
         self.peer_paused = False
@@ -214,25 +215,16 @@ class ReliableUDP(asyncio.DatagramProtocol):
             self._learn_peer(mask)
         was_paused = self.peer_paused
         if ack > self.peer_ack:
+            for confirmed in range(self.peer_ack, ack):
+                self._acknowledge(confirmed, was_paused)
             self.peer_ack = ack
             self.peer_paused = False
         if ack == self.peer_ack and sack & 1:
             self.peer_paused = True
-        newly_acked = []
-        for s, pending in self.pending.items():
-            if s < ack or (ack <= s < ack + SACK_SPAN and sack & (1 << (s - ack))):
-                newly_acked.append(s)
-                if pending.retries == 0 and not was_paused:
-                    sample = max(0.001, self.last_rx - pending.sent)
-                    if self.srtt is None:
-                        self.srtt, self.rttvar = sample, sample / 2
-                    else:
-                        self.rttvar = 0.75 * self.rttvar + 0.25 * abs(self.srtt - sample)
-                        self.srtt = 0.875 * self.srtt + 0.125 * sample
-                    self.rto = min(2.0, max(0.1, self.srtt + 4 * self.rttvar))
-        for s in newly_acked:
-            del self.pending[s]
-            self.cwnd = min(float(self.tx_window), self.cwnd + 1 / self.cwnd)
+        while sack:
+            bit = sack & -sack
+            self._acknowledge(ack + bit.bit_length() - 1, was_paused)
+            sack ^= bit
         if kind == HELLO:
             self._send(HELLO_ACK)
         elif kind == HELLO_ACK:
@@ -245,6 +237,20 @@ class ReliableUDP(asyncio.DatagramProtocol):
                 self._flush_received()
             self._send(ACK)
         self.wakeup.set()
+
+    def _acknowledge(self, seq, was_paused):
+        pending = self.pending.pop(seq, None)
+        if pending is None:
+            return
+        if pending.retries == 0 and not was_paused:
+            sample = max(0.001, self.last_rx - pending.sent)
+            if self.srtt is None:
+                self.srtt, self.rttvar = sample, sample / 2
+            else:
+                self.rttvar = 0.75 * self.rttvar + 0.25 * abs(self.srtt - sample)
+                self.srtt = 0.875 * self.srtt + 0.125 * sample
+            self.rto = min(2.0, max(0.1, self.srtt + 4 * self.rttvar))
+        self.cwnd = min(float(self.tx_window), self.cwnd + 1 / self.cwnd)
 
     def _flush_received(self):
         while self.rx_next in self.reorder and not self.rx_queue.full():
@@ -284,6 +290,44 @@ class ReliableUDP(asyncio.DatagramProtocol):
             except asyncio.TimeoutError:
                 pass
 
+    def _retry_pending(self, now):
+        next_retry = float("inf")
+        reduced = False
+        for seq, pending in list(self.pending.items()):
+            deadline = pending.sent + pending.timeout
+            if self.rate > 0 and self.tokens < len(pending.data):
+                deadline = max(deadline, now + (len(pending.data) - self.tokens) / self.rate)
+            elif now >= deadline:
+                if pending.retries >= 10:
+                    raise TimeoutError("UDP retransmission budget exhausted")
+                if not reduced:
+                    self.cwnd = max(2.0, self.cwnd / 2)
+                    reduced = True
+                pending.retries += 1
+                pending.timeout = min(3.0, pending.timeout * 2)
+                pending.sent = now
+                deadline = now + pending.timeout
+                self._send(DATA, seq, pending.data)
+                if self.rate > 0:
+                    self.tokens -= len(pending.data)
+                self.retransmissions += 1
+            next_retry = min(next_retry, deadline)
+        return next_retry
+
+    def _send_data(self, now):
+        if now >= self._next_retry:
+            self._next_retry = self._retry_pending(now)
+        while (not self.tx_queue.empty() and len(self.pending) < int(self.cwnd)
+               and self.tx_next < self.peer_ack + self.tx_window
+               and (self.rate <= 0 or self.tokens >= CHUNK)):
+            data = self.tx_queue.get_nowait()
+            self.pending[self.tx_next] = Pending(data, now, self.rto)
+            self._next_retry = min(self._next_retry, now + self.rto)
+            self._send(DATA, self.tx_next, data)
+            self.tx_next += 1
+            self.sent_bytes += len(data)
+            self.tokens -= len(data)
+
     async def _run(self):
         try:
             hello_at = 0.0
@@ -300,31 +344,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
                         self._send(HELLO)
                         hello_at = now + 0.3
                 elif not self.peer_paused:
-                    reduced = False
-                    for seq, pending in list(self.pending.items()):
-                        if (now - pending.sent >= pending.timeout
-                                and (self.rate <= 0 or self.tokens >= len(pending.data))):
-                            if pending.retries >= 10:
-                                raise TimeoutError("UDP retransmission budget exhausted")
-                            if not reduced:
-                                self.cwnd = max(2.0, self.cwnd / 2)
-                                reduced = True
-                            pending.retries += 1
-                            pending.timeout = min(3.0, pending.timeout * 2)
-                            pending.sent = now
-                            self._send(DATA, seq, pending.data)
-                            if self.rate > 0:
-                                self.tokens -= len(pending.data)
-                            self.retransmissions += 1
-                    while (not self.tx_queue.empty() and len(self.pending) < int(self.cwnd)
-                           and self.tx_next < self.peer_ack + self.tx_window
-                           and (self.rate <= 0 or self.tokens >= CHUNK)):
-                        data = self.tx_queue.get_nowait()
-                        self.pending[self.tx_next] = Pending(data, now, self.rto)
-                        self._send(DATA, self.tx_next, data)
-                        self.tx_next += 1
-                        self.sent_bytes += len(data)
-                        self.tokens -= len(data)
+                    self._send_data(now)
                 probe_interval = min(self.keepalive, 1.0) if self.peer_paused else self.keepalive
                 if self.ready.is_set() and now - self.last_tx >= probe_interval:
                     self._send(PING)
