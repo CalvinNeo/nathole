@@ -28,9 +28,6 @@ import nat4_rudp as rudp
 FRAME = struct.Struct("!BII")
 OPEN, OPEN_OK, DATA, FIN, RESET, CREDIT = range(1, 7)
 BLOCK = 16384
-# Per-stream in-flight credit. It must stay above WINDOW * CHUNK of the transport,
-# otherwise this layer, not the congestion window, bounds the throughput. The
-# transport negotiates the effective value with the peer at HELLO.
 CREDIT_LIMIT = rudp.CREDIT_LIMIT
 MAX_STREAMS = 16
 # Interval of the periodic [transport] stats line that reports congestion state.
@@ -216,7 +213,6 @@ class Stream:
         self.credit = owner.send_credit
         self.receive_credit = owner.receive_credit
         self.buffer = bytearray()
-        self.credit_event = asyncio.Event()
         self.data_event = asyncio.Event()
         self.opened = asyncio.Event()
         self.remote_fin = self.tx_fin = self.rx_fin = self.closed = False
@@ -226,19 +222,40 @@ class Stream:
         self.opened.set()
         self.tasks.extend([asyncio.create_task(self._read_tcp()), asyncio.create_task(self._write_tcp())])
 
+    @property
+    def available_credit(self):
+        outstanding = self.owner.send_credit - self.credit
+        private = max(0, CREDIT_LIMIT - outstanding)
+        return max(0, min(self.owner.active_credit - outstanding, private + self.owner.shared_credit))
+
+    def _change_credit(self, amount):
+        """Only outstanding bytes beyond a stream's baseline use the shared pool."""
+        excess = self.owner.send_credit - self.credit - CREDIT_LIMIT
+        self.owner.shared_credit += max(0, excess) - max(0, excess - amount)
+        self.credit += amount
+        if amount > 0:
+            self.owner.credit_event.set()
+
+    async def _wait_credit(self, minimum):
+        while True:
+            available = self.available_credit
+            if available >= minimum:
+                return available
+            self.owner.credit_event.clear()
+            await self.owner.credit_event.wait()
+
     async def _read_tcp(self):
         try:
             while not self.closed:
-                while self.credit == 0:
-                    self.credit_event.clear()
-                    await self.credit_event.wait()
-                data = await self.reader.read(min(BLOCK, self.credit))
+                available = await self._wait_credit(1)
+                data = await self.reader.read(min(BLOCK, available))
                 if not data:
                     await self.owner.send(FIN, self.sid)
                     self.tx_fin = True
                     await self._finished()
                     return
-                self.credit -= len(data)
+                await self._wait_credit(len(data))
+                self._change_credit(-len(data))
                 await self.owner.send(DATA, self.sid, data)
         except asyncio.CancelledError:
             pass
@@ -284,6 +301,7 @@ class Stream:
             return
         self.closed = True
         self.owner.streams.pop(self.sid, None)
+        self._change_credit(self.owner.send_credit - self.credit)
         own_task = asyncio.current_task()
         others = [t for t in self.tasks if t is not own_task]
         for task in others:
@@ -305,7 +323,9 @@ class Multiplexer:
         # Negotiated with the peer through the transport handshake.
         self.send_credit = CREDIT_LIMIT if send_credit is None else int(send_credit)
         self.receive_credit = CREDIT_LIMIT if receive_credit is None else int(receive_credit)
-        self.buffer_limit = max(CREDIT_LIMIT, self.receive_credit)
+        self.active_credit = self.send_credit
+        self.shared_credit = max(0, self.send_credit - CREDIT_LIMIT)
+        self.credit_event = asyncio.Event()
         self.streams = {}
         self.next_sid = 1
         self.last_open = 0
@@ -316,6 +336,12 @@ class Multiplexer:
         self.closed = False
         self.ready = asyncio.Event()
         self.error = None
+
+    def set_active_credit(self, target):
+        limit = min(self.send_credit, max(1, target))
+        if limit > self.active_credit:
+            self.credit_event.set()
+        self.active_credit = limit
 
     async def send(self, kind, sid, payload=b""):
         while self.outgoing.full():
@@ -355,7 +381,7 @@ class Multiplexer:
     async def _open_target(self, stream):
         try:
             stream.reader, stream.writer = await asyncio.wait_for(
-                asyncio.open_connection(*self.target, limit=self.buffer_limit), 5)
+                asyncio.open_connection(*self.target, limit=CREDIT_LIMIT), 5)
             await self.send(OPEN_OK, stream.sid)
             stream.start()
         except asyncio.CancelledError:
@@ -407,8 +433,7 @@ class Multiplexer:
                 amount = struct.unpack("!I", payload)[0]
                 if amount == 0 or stream.credit + amount > self.send_credit:
                     raise ValueError("invalid stream credit")
-                stream.credit += amount
-                stream.credit_event.set()
+                stream._change_credit(amount)
 
     async def run(self):
         try:
@@ -420,7 +445,7 @@ class Multiplexer:
             if self.is_server:
                 n.log("[tunnel] TUNNEL_READY target={} mutual_TLS=true".format(n.addr_text(self.target)))
             else:
-                self.listener = await asyncio.start_server(self._accept, *self.listen, limit=self.buffer_limit)
+                self.listener = await asyncio.start_server(self._accept, *self.listen, limit=CREDIT_LIMIT)
                 self.listen = self.listener.sockets[0].getsockname()
                 n.log("[tunnel] TUNNEL_READY listen={} mutual_TLS=true".format(n.addr_text(self.listen)))
             self.ready.set()
@@ -460,14 +485,14 @@ class TunnelSampler:
         self.cpu = time.process_time()
         self.sent = channel.packet_no
         self.checked = channel.hmac_checks
-        self.states = dict.fromkeys(("empty", "paused", "window", "cwnd", "rate", "ready"), 0)
+        self.states = dict.fromkeys(("empty", "paused", "window", "bdp", "cwnd", "rate", "ready"), 0)
         self.no_credit = 0
 
     def sample(self, mux):
         if not self.channel.ready.is_set():
             return
         self.states[self.channel.send_state()] += 1
-        if mux and any(not stream.tx_fin and not stream.credit for stream in mux.streams.values()):
+        if mux and any(not stream.tx_fin and not stream.available_credit for stream in mux.streams.values()):
             self.no_credit += 1
 
     def collect(self):
@@ -521,6 +546,8 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
         reader, writer = await bridge.start(context, is_server, max(CREDIT_LIMIT, channel.rx_credit))
         mux = Multiplexer(reader, writer, is_server, target, listen,
                           send_credit=channel.tx_credit, receive_credit=channel.rx_credit)
+        mux.set_active_credit(channel.active_credit)
+        channel.on_credit_change = mux.set_active_credit
         task = asyncio.create_task(mux.run())
         if on_ready:
             # Test/deployment integration hook; never exposes private key bytes.
@@ -530,6 +557,7 @@ async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, sec
                 on_ready(mux)
         await task
     finally:
+        channel.on_credit_change = None
         reporter.cancel()
         await asyncio.gather(reporter, return_exceptions=True)
         if task:
@@ -573,14 +601,13 @@ def main(argv=None):
                             help="preferred payload bytes per packet (1..%d, default %d); the peer "
                                  "limit exchanged at HELLO can lower it" % (rudp.MAX_CHUNK, rudp.CHUNK))
         command.add_argument("--window", type=int, default=None,
-                            help="preferred packets in flight (1..%d, default %d); the peer limit "
-                                 "exchanged at HELLO can lower it" % (rudp.MAX_WINDOW, rudp.WINDOW))
+                            help="maximum adaptive window in packets (1..%d, default %d); the peer "
+                                 "limit exchanged at HELLO can lower it" % (rudp.MAX_WINDOW, rudp.MAX_WINDOW))
         command.add_argument("--queue", type=int, default=None,
                             help="send and receive buffer size in packets (default %d)" % rudp.QUEUE)
         command.add_argument("--credit", type=int, default=None,
-                            help="preferred per-stream credit in bytes (1..%d, default %d); the peer "
-                                 "limit exchanged at HELLO can lower it"
-                                 % (rudp.MAX_CREDIT, rudp.CREDIT_LIMIT))
+                            help="per-stream credit in bytes (1..%d, default: adapt to the window); "
+                                 "the peer limit exchanged at HELLO can lower it" % rudp.MAX_CREDIT)
         if role == "serve":
             command.add_argument("--target", default="127.0.0.1:5005", help="fixed TCP service on NAS")
         else:

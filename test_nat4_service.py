@@ -132,6 +132,22 @@ class ServiceTests(unittest.TestCase):
             http.shutdown()
             http.server_close()
 
+    def test_window_ceiling_is_checked_before_spawn(self):
+        peer = self.peer("connect", "127.0.0.1:40000", window=1024)
+        self.write([peer])
+        specs, delays = service.load_config(self.config)
+        options = specs["connect"]
+        self.assertEqual(options[options.index("--window") + 1], "1024")
+        self.assertNotIn("--credit", options)
+        peer["credit"] = 1048576
+        self.write([peer])
+        options = service.load_config(self.config)[0]["connect"]
+        self.assertEqual(options[options.index("--credit") + 1], "1048576")
+        peer["window"] = 1025
+        self.write([peer])
+        with self.assertRaisesRegex(ValueError, "invalid peer window"):
+            service.load_config(self.config)
+
     def test_invalid_retry_configuration_is_rejected_before_spawn(self):
         for value in (False, -1, float("nan"), 1000):
             self.config.write_text(json.dumps({"retry": {"initial_seconds": value}}), encoding="utf-8")

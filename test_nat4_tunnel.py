@@ -99,6 +99,12 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(values["send_paused_pct"], 100)
         self.assertEqual(values["send_window_pct"], 0)
         self.assertEqual(values["stream_credit_pct"], 0)
+        channel.peer_paused = False
+        channel.active_window = channel.tx_next = 32
+        sampler.sample(mux)
+        values = sampler.collect()
+        self.assertEqual(values["send_bdp_pct"], 100)
+        self.assertEqual(values["send_window_pct"], 0)
 
     async def test_worker_cpu_and_packet_rates_use_actual_elapsed_time(self):
         channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
@@ -114,7 +120,323 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((second["worker_cpu_percent"], second["tx_pps"], second["rx_pps"]), (50, 3, 0))
 
 
+class WindowControlTests(unittest.IsolatedAsyncioTestCase):
+    def sender(self, rate=0, **options):
+        return r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True,
+                             rate=rate, **options)
+
+    def confirm(self, channel, end, now):
+        channel.last_rx = now
+        for seq in range(channel.peer_ack, end):
+            channel._acknowledge(seq, False)
+        channel.peer_ack = end
+
+    async def test_receive_mask_rolls_high_offsets_into_view_without_scanning_reorder(self):
+        class NoScan(dict):
+            def __iter__(self):
+                raise AssertionError("scanned the reorder buffer")
+
+        receiver = self.sender(queue=1)
+        receiver.reorder = NoScan()
+        receiver.transport = Mock()
+        replies = []
+        receiver.send_hook = lambda send, packet, target: replies.append(r.HEADER.unpack_from(packet)[5:])
+        sender = r.ReliableUDP(receiver.remote, "test", "client", "nas", b"k" * 32, False)
+        sender.transport = Mock()
+        sender.transport.sendto = receiver._receive_packet
+        for seq, data in ((receiver.rx_window, b"outside"), (receiver.rx_window - 1, b"last"),
+                          (64, b"far"), (2, b"two"), (0, b"zero"), (1, b"one"), (1, b"duplicate")):
+            sender._send(r.DATA, seq, data)
+        high = 1 << 63
+        self.assertEqual(replies, [(0, 0), (0, 0), (0, 0), (0, 4), (1, high | 2),
+                                   (1, high | 3), (1, high | 3)])
+        self.assertEqual(await receiver.read(), b"zero")
+        self.assertEqual(replies[-1], (2, (high >> 1) | 1))
+        self.assertEqual(await receiver.read(), b"one")
+        self.assertEqual(replies[-1], (3, high >> 2))
+        self.assertEqual(await receiver.read(), b"two")
+        self.assertEqual(len(receiver.reorder), 2)
+        self.assertEqual(receiver._rx_sack.bit_length(), receiver.rx_window - receiver.rx_next)
+
+    async def flight(self, size=4, rate=0):
+        sender = self.sender(rate=rate)
+        sender.transport = Mock()
+        sender.pending = TrackedPending()
+        sender.cwnd = float(size)
+        await sender.write(b"x" * size * r.CHUNK)
+        sender._send_data(1.0)
+        sender.last_rx = 1.03125
+        return sender
+
+    async def test_fast_retry_counts_unique_sent_packets_once_then_falls_back_to_timeout(self):
+        sender = await self.flight()
+        with patch.object(sender, "_acknowledge", wraps=sender._acknowledge) as confirm:
+            for repeat in range(5):
+                sender._process_ack(0, (1 << 63) | 0b110)
+            self.assertEqual(confirm.call_count, 2)
+            self.assertEqual(sender._fast_retry_at, float("inf"))
+            sender._process_ack(0, 0b1110)
+            self.assertEqual(confirm.call_count, 3)
+        self.assertTrue(sender.tx_queue.empty())
+        deadline = sender._fast_retry_at
+        self.assertTrue(sender.last_rx < deadline < 1.3)
+        sender._send_data(deadline - 0.001)
+        self.assertEqual(sender.retransmissions, 0)
+        sender._send_data(deadline)
+        self.assertEqual((sender.fast_retransmissions, sender.retransmissions), (1, 1))
+        self.assertEqual(sender.pending.scans, 0)
+        self.assertEqual((sender.cwnd, sender.ssthresh), (3.5, 3.5))
+        retried = sender.transport.sendto.call_args.args[0]
+        self.assertEqual(r.HEADER.unpack_from(retried)[3:5], (4, 0))
+        sender._process_ack(0, 0b1110)
+        sender._send_data(1.3)
+        self.assertEqual(sender.retransmissions, 1)
+        sender._send_data(deadline + 0.3)
+        self.assertEqual((sender.stats()["fast_retransmissions"], sender.retransmissions), (1, 2))
+        self.assertEqual(sender.pending[0].timeout, 0.6)
+        timing = sender.srtt, sender.rttvar
+        sender.last_rx = 1.5
+        sender._process_ack(4, 0)
+        self.assertEqual((sender.srtt, sender.rttvar), timing)
+        self.assertFalse(sender.pending)
+
+    async def test_fast_retry_cancels_on_reordering_or_pause_and_respects_pacing(self):
+        for paused in (False, True):
+            sender = await self.flight()
+            sender._process_ack(0, 0b1110)
+            deadline = sender._fast_retry_at
+            if paused:
+                sender._process_ack(0, 0b1111)
+                self.assertTrue(sender.peer_paused)
+            else:
+                sender._process_ack(4, 0)
+            sender._send_data(deadline)
+            self.assertEqual(sender.retransmissions, 0)
+            self.assertEqual(sender._fast_retry_at, float("inf"))
+        sender = await self.flight(rate=10 * r.CHUNK)
+        sender._process_ack(0, 0b1110)
+        deadline = sender._fast_retry_at
+        sender._send_data(deadline)
+        self.assertEqual(sender.retransmissions, 0)
+        self.assertAlmostEqual(sender._fast_retry_at, deadline + 0.1)
+        sender.tokens = r.CHUNK
+        sender._send_data(sender._fast_retry_at)
+        self.assertEqual((sender.fast_retransmissions, sender.tokens), (1, 0))
+
+    async def test_fast_retry_follows_the_first_unconfirmed_gap_across_mask_shifts(self):
+        sender = await self.flight(7)
+        sender._process_ack(0, 0b1111010)
+        self.assertEqual(set(sender.pending), {0, 2})
+        sender._send_data(sender._fast_retry_at)
+        self.assertEqual((sender.pending[0].retries, sender.pending[2].retries), (1, 0))
+        reduced = sender.cwnd
+        sender.last_rx = 1.0625
+        sender._process_ack(2, 0)
+        self.assertEqual(sender._peer_sack, 0b11110)
+        sender._process_ack(0, 0b1111011)
+        self.assertFalse(sender.peer_paused)
+        self.assertTrue(sender.last_rx < sender._fast_retry_at < 1.3)
+        sender._send_data(sender._fast_retry_at)
+        self.assertEqual((sender.fast_retransmissions, sender.cwnd), (2, reduced))
+        self.assertEqual(sender.pending.scans, 0)
+
+    async def test_auto_credit_negotiates_in_kib_without_raising_legacy_or_fixed_limits(self):
+        sender = self.sender()
+        peer = self.sender()
+        ceiling = 2 * r.MAX_WINDOW * r.CHUNK
+        self.assertEqual(sender.rx_credit, ceiling)
+        self.assertEqual(sender.tx_credit, r.CREDIT_LIMIT)
+        sender._learn_peer(peer._advertisement() & ((1 << 48) - 1))
+        self.assertEqual((sender.tx_window, sender.tx_credit), (r.MAX_WINDOW, r.CREDIT_LIMIT))
+        sender._learn_peer(peer._advertisement())
+        self.assertEqual((sender.tx_credit, sender.active_credit), (ceiling, r.CREDIT_LIMIT))
+        sender._set_active_window(513)
+        self.assertEqual(sender.active_credit % 1024, 0)
+        self.assertTrue(0 <= sender.active_credit - 2 * 513 * r.CHUNK < 1024)
+        sender._set_active_window(sender.tx_window)
+        self.assertEqual(sender.stats()["active_credit"], ceiling)
+        sender.ready.set()
+        sender._learn_peer(self.sender(window=256)._advertisement())
+        self.assertEqual((sender.tx_window, sender.tx_credit), (r.MAX_WINDOW, ceiling))
+        for fixed in (65536, r.CREDIT_LIMIT, r.MAX_CREDIT):
+            sender = self.sender(credit=fixed)
+            sender._learn_peer(peer._advertisement())
+            self.assertEqual(sender.rx_credit, max(r.CREDIT_LIMIT, fixed))
+            self.assertEqual(sender.active_credit, min(fixed, ceiling))
+
+    async def test_full_flights_double_then_use_additive_increase(self):
+        sender = self.sender(window=12)
+        sender.ssthresh = 8.0
+        await sender.write(b"x" * (20 * r.CHUNK))
+        sender._send_data(0.0)
+        self.assertEqual(sender.tx_next, 4)
+        self.confirm(sender, 4, 0.01)
+        self.assertEqual(sender.cwnd, 8.0)
+        sender._send_data(0.01)
+        self.assertEqual(len(sender.pending), 8)
+        self.confirm(sender, 5, 0.02)
+        self.assertEqual(sender.cwnd, 8.125)
+
+    async def test_window_grows_only_after_negotiation_and_a_full_delivery_interval(self):
+        sender = self.sender()
+        sender._learn_peer(0)
+        self.assertEqual((sender.tx_window, sender.active_window), (r.WINDOW, r.WINDOW))
+        sender._learn_peer(sender._advertisement())
+        self.assertEqual((sender.tx_window, sender.active_window), (r.MAX_WINDOW, r.WINDOW))
+        self.assertEqual(sender.ssthresh, r.MAX_WINDOW)
+        sender.cwnd = float(r.WINDOW)
+        await sender.write(b"x" * (2 * r.WINDOW * r.CHUNK))
+        sender._send_data(0.0)
+        self.assertEqual(sender.send_state(), "bdp")
+        self.confirm(sender, r.WINDOW, 0.0625)
+        self.assertEqual(sender.active_window, r.WINDOW)
+        sender._send_data(0.0625)
+        self.confirm(sender, r.WINDOW + 1, 0.125)
+        self.assertEqual(sender.delivery_bps, r.WINDOW * r.CHUNK / 0.0625)
+        self.assertEqual(sender.active_window, 2 * r.WINDOW)
+        self.assertEqual(sender.cwnd, r.WINDOW + 1)
+        self.assertEqual(sender.stats()["base_rtt_ms"], 62.5)
+        sender._learn_peer(self.sender(window=256)._advertisement())
+        self.assertEqual((sender.active_window, sender.cwnd, sender.ssthresh), (256, 256, 256))
+        self.assertEqual(sender.delivery_bps, 0)
+
+    async def test_pacing_caps_delivery_and_a_small_peer_limit_beats_the_floor(self):
+        sender = self.sender(rate=64 * r.CHUNK)
+        sender.srtt = sender._base_rtt = 0.0625
+        sender.last_rx = 0.0
+        sender._record_delivery(r.CHUNK)
+        for interval in range(16):
+            for packet in range(15):
+                sender._record_delivery(r.CHUNK)
+            sender.last_rx += 0.0625
+            sender._record_delivery(r.CHUNK)
+            if interval == 0:
+                self.assertEqual(sender.active_window, 192)
+        self.assertEqual(sender.delivery_bps, sender.rate)
+        self.assertEqual(sender.active_window, r.MIN_ADAPTIVE_WINDOW)
+        sender._learn_peer((r.HELLO_TAG << 32) | (r.CHUNK << 16) | 1)
+        self.assertEqual((sender.cwnd, sender.active_window), (1, 1))
+        await sender.write(b"x" * (2 * r.CHUNK))
+        sender._send_data(1.0)
+        sender._send_data(1.5)
+        self.assertEqual((sender.tx_next, sender.cwnd, sender.ssthresh), (1, 1, 1))
+
+    async def test_sparse_traffic_does_not_inflate_cwnd_and_idle_restarts_small(self):
+        sender = self.sender()
+        await sender.write(b"only one")
+        sender._send_data(0.0)
+        self.confirm(sender, 1, 0.01)
+        self.assertEqual(sender.cwnd, r.INITIAL_CWND)
+        sender.cwnd = 100.0
+        sender.delivery_bps = 1000000
+        await sender.write(b"x" * (10 * r.CHUNK))
+        sender._send_data(2.0)
+        self.assertEqual(len(sender.pending), r.INITIAL_CWND)
+        self.assertEqual(sender.delivery_bps, 0)
+        self.assertIsNone(sender.stats()["base_rtt_ms"])
+        self.confirm(sender, 5, 2.0625)
+        self.assertEqual(sender.stats()["base_rtt_ms"], 62.5)
+
+    async def test_window_shrinks_without_discarding_packets_already_in_flight(self):
+        sender = self.sender(window=65)
+        sender.cwnd = 65.0
+        await sender.write(b"x" * (66 * r.CHUNK))
+        sender._send_data(0.0)
+        self.confirm(sender, 1, 0.015625)
+        self.confirm(sender, 2, 0.078125)
+        self.assertEqual((sender.active_window, sender.cwnd), (49, 49))
+        sender._send_data(0.078125)
+        self.assertEqual((sender.tx_next, len(sender.pending)), (65, 63))
+        self.assertEqual(sender.send_state(), "bdp")
+        self.confirm(sender, 17, 0.09375)
+        sender._send_data(0.09375)
+        self.assertEqual((sender.tx_next, len(sender.pending)), (66, 49))
+
+    async def test_expired_rtt_minimum_is_replaced_on_a_busy_path(self):
+        sender = self.sender()
+        sender.pending[0] = r.Pending(b"first", 0.0, 0.3)
+        self.confirm(sender, 1, 0.015625)
+        sender.pending[1] = r.Pending(b"next", 1.0, 0.3)
+        self.confirm(sender, 2, 1.0625)
+        self.assertEqual(sender._base_rtt, 0.015625)
+        sender.pending[2] = r.Pending(b"later", r.BASE_RTT_LIFETIME, 0.3)
+        self.confirm(sender, 3, r.BASE_RTT_LIFETIME + 0.0625)
+        self.assertEqual(sender._base_rtt, 0.0625)
+
+    async def test_paced_retries_reduce_once_per_flight_and_again_on_repeat_timeout(self):
+        sender = self.sender(rate=4096)
+        sender.cwnd = 16.0
+        sender.rto = 0.25
+        await sender.write(b"x" * (2 * r.CHUNK))
+        sender._send_data(1.0)
+        for now, count, expected in ((1.25, 1, 8), (1.5625, 2, 8), (1.75, 3, 4)):
+            sender.tokens = r.CHUNK
+            sender._send_data(now)
+            self.assertEqual(sender.retransmissions, count)
+            self.assertEqual((sender.cwnd, sender.ssthresh), (expected, expected))
+        self.confirm(sender, 2, 1.875)
+        self.assertEqual(sender.cwnd, 4)
+        self.assertIsNone(sender.srtt)
+
+
 class MultiplexerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_credit_growth_wakes_sender_and_shrink_waits_for_real_returns(self):
+        channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
+        channel._learn_peer(channel._advertisement())
+        channel.ready.set()
+        mux = t.Multiplexer(asyncio.StreamReader(), None, True, send_credit=channel.tx_credit)
+        mux.set_active_credit(channel.active_credit)
+        channel.on_credit_change = mux.set_active_credit
+        stream = t.Stream(mux, 1)
+        mux.streams[1] = stream
+        stream._change_credit(-r.CREDIT_LIMIT)
+        waiting = asyncio.create_task(stream._wait_credit(1))
+        await asyncio.sleep(0)
+        self.assertFalse(waiting.done())
+        channel._set_active_window(512)
+        self.assertEqual(await asyncio.wait_for(waiting, 1), channel.active_credit - r.CREDIT_LIMIT)
+        stream._change_credit(-t.BLOCK)
+        channel._set_active_window(256)
+        self.assertEqual(stream.available_credit, 0)
+        self.assertEqual(mux.send_credit - stream.credit, r.CREDIT_LIMIT + t.BLOCK)
+        sampler = t.TunnelSampler(channel)
+        sampler.sample(mux)
+        self.assertEqual(sampler.collect()["stream_credit_pct"], 100)
+        for amount in (t.BLOCK + 1, r.CREDIT_LIMIT):
+            mux.reader.feed_data(t.FRAME.pack(t.CREDIT, 1, 4) + amount.to_bytes(4, "big"))
+        mux.reader.feed_eof()
+        with self.assertRaisesRegex(ValueError, "invalid stream credit"):
+            await mux._read()
+        self.assertEqual(stream.available_credit, 1)
+        self.assertEqual(mux.shared_credit, mux.send_credit - r.CREDIT_LIMIT)
+        await mux.close()
+
+    async def test_shared_credit_is_rechecked_after_tcp_read_and_released_on_close(self):
+        mux = t.Multiplexer(None, None, True, send_credit=2 * r.CREDIT_LIMIT)
+        first = t.Stream(mux, 1)
+        second = t.Stream(mux, 2, asyncio.StreamReader())
+        third = t.Stream(mux, 3)
+        mux.streams.update({1: first, 2: second, 3: third})
+        second._change_credit(-r.CREDIT_LIMIT)
+        second.tasks.append(asyncio.create_task(second._read_tcp()))
+        try:
+            await asyncio.sleep(0)
+            first._change_credit(-mux.send_credit)
+            second.reader.feed_data(b"tail")
+            await asyncio.sleep(0)
+            self.assertTrue(mux.outgoing.empty())
+            self.assertEqual((mux.shared_credit, second.available_credit), (0, 0))
+            self.assertEqual(third.available_credit, r.CREDIT_LIMIT)
+            await first.close()
+            await first.close()
+            frame = await asyncio.wait_for(mux.outgoing.get(), 1)
+            self.assertEqual(frame, t.FRAME.pack(t.DATA, 2, 4) + b"tail")
+            self.assertEqual(mux.shared_credit, r.CREDIT_LIMIT - 4)
+        finally:
+            await mux.close()
+        self.assertEqual(mux.shared_credit, r.CREDIT_LIMIT)
+        self.assertTrue(second.tasks[0].done())
+
     async def test_full_send_queue_wakes_on_drain_and_close(self):
         writer = Mock()
         writer.drain = asyncio.Event().wait
@@ -300,12 +622,13 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         await asyncio.gather(sender.wait_ready(), receiver.wait_ready())
         receiver.send_hook = lambda send, packet, target: sender.datagram_received(packet, sender.remote)
         sender.tx_next = 68
+        sender._limited_until = sender.tx_next
         sender.pending = TrackedPending((seq, r.Pending(b"data", sender.last_rx, 0.3))
                                         for seq in range(sender.tx_next))
 
         def acknowledge(ack, *selective):
             receiver.rx_next = ack
-            receiver.reorder = dict.fromkeys(selective, b"data")
+            receiver._rx_sack = sum(1 << (seq - ack) for seq in selective)
             receiver._send(r.ACK)
 
         acknowledge(1, 3, 64)
@@ -318,6 +641,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sender.peer_ack, 4)
         self.assertFalse(sender.peer_paused)
         self.assertEqual(set(sender.pending), set(range(4, 68)) - {5, 6, 64})
+        self.assertEqual(sender.cwnd, 11.0)
 
         acknowledge(4, 4)
         self.assertTrue(sender.peer_paused)
@@ -328,10 +652,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         acknowledge(9)
         self.assertEqual((sender.srtt, sender.rttvar, sender.rto), timing)
         self.assertEqual(set(sender.pending), set(range(9, 68)) - {64})
-        expected = 4.0
-        for confirmation in range(10):
-            expected += 1 / expected
-        self.assertEqual(sender.cwnd, expected)
+        self.assertEqual(sender.cwnd, 11.0)
         self.assertEqual(sender.pending.scans, 0)
 
     async def test_retry_checks_follow_earlier_new_deadlines_and_backoff(self):

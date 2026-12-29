@@ -15,6 +15,7 @@ import threading
 import time
 
 import nat4_demo as n
+import nat4_rudp as rudp
 import nat4_tunnel as tunnel
 
 
@@ -92,8 +93,8 @@ def load_config(filename):
                 raise ValueError("invalid peer %s" % key)
             options[key] = item
         # Optional send-side transport tuning; absent keys keep the built-in limits.
-        for key, low, high in (("chunk", 1, 4096), ("window", 1, 4096), ("queue", 1, 65536),
-                                ("credit", 1, 16777216)):
+        for key, low, high in (("chunk", 1, 4096), ("window", 1, rudp.MAX_WINDOW), ("queue", 1, 65536),
+                                ("credit", 1, rudp.MAX_CREDIT)):
             item = peer.get(key)
             if item is None:
                 continue
