@@ -79,9 +79,19 @@ def udp_recv(sock):
         return None
 
 
+RECEIVE_BUFFER = 4 * 1024 * 1024
+
+
 def udp_bind(bind):
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
+        try:
+            # A receiver that falls behind otherwise loses datagrams in the kernel
+            # before the event loop sees them, which the sender can only repair by
+            # timeout.
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, RECEIVE_BUFFER)
+        except OSError:
+            pass  # The system may cap or refuse the request; the default still works.
         sock.bind(bind)
         sock.setblocking(False)
         return sock

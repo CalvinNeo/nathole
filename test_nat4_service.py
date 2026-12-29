@@ -132,7 +132,7 @@ class ServiceTests(unittest.TestCase):
             http.shutdown()
             http.server_close()
 
-    def test_window_ceiling_is_checked_before_spawn(self):
+    def test_window_ceiling_is_clamped_before_spawn(self):
         peer = self.peer("connect", "127.0.0.1:40000", window=1024)
         self.write([peer])
         specs, delays = service.load_config(self.config)
@@ -143,7 +143,11 @@ class ServiceTests(unittest.TestCase):
         self.write([peer])
         options = service.load_config(self.config)[0]["connect"]
         self.assertEqual(options[options.index("--credit") + 1], "1048576")
-        peer["window"] = 1025
+        peer["window"] = 4096
+        self.write([peer])
+        options = service.load_config(self.config)[0]["connect"]
+        self.assertEqual(options[options.index("--window") + 1], str(service.rudp.MAX_WINDOW))
+        peer["window"] = 0
         self.write([peer])
         with self.assertRaisesRegex(ValueError, "invalid peer window"):
             service.load_config(self.config)

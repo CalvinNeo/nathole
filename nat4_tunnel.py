@@ -518,6 +518,12 @@ class TunnelSampler:
 
 async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, secret, context,
                      target=None, listen=("127.0.0.1", 18080), on_ready=None, **transport_options):
+    for name, limit in (("chunk", rudp.MAX_CHUNK), ("window", rudp.MAX_WINDOW),
+                        ("credit", rudp.MAX_CREDIT)):
+        value = transport_options.get(name)
+        if value is not None and value > limit:
+            n.log("[tunnel] {} {} exceeds the protocol limit {}; using {}".format(name, value, limit, limit))
+            transport_options[name] = limit
     channel = await rudp.attach(endpoint, remote, session, own_id, other_id, secret, is_server,
                                 **transport_options)
     bridge = TLSBridge(channel)
@@ -625,14 +631,12 @@ def main(argv=None):
         listen = n.address(args.listen, allow_zero=True) if not is_server else None
         if listen and not ipaddress.IPv4Address(listen[0]).is_loopback:
             raise ValueError("--listen must be a loopback address, e.g. 127.0.0.1:18080")
-        if not 0 <= args.rate_kib <= 10240:
-            raise ValueError("--rate-kib must be 0..10240 (0 disables the cap)")
-        for name, value, limit in (("--chunk", args.chunk, rudp.MAX_CHUNK),
-                                   ("--window", args.window, rudp.MAX_WINDOW),
-                                   ("--queue", args.queue, 65536),
-                                   ("--credit", args.credit, rudp.MAX_CREDIT)):
-            if value is not None and not 1 <= value <= limit:
-                raise ValueError("%s must be 1..%d" % (name, limit))
+        if args.rate_kib < 0:
+            raise ValueError("--rate-kib must be at least 0 (0 disables the cap)")
+        for name, value in (("--chunk", args.chunk), ("--window", args.window),
+                            ("--queue", args.queue), ("--credit", args.credit)):
+            if value is not None and value < 1:
+                raise ValueError("%s must be at least 1" % name)
         cfg = n.PeerConfig(n.address(args.server), args.room, args.id, args.strategy,
                            args.fanout, args.pps, args.port_min, args.port_max, secrets.randbits(64),
                            [n.address(p) for p in args.probes.split(",")] if args.probes else None)

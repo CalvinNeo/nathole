@@ -30,7 +30,9 @@ paths resolve against the configuration file. Use a distinct room and credential
 bundle for each device. A client peer uses `role: "connect"`, `id: "client"`, its
 client credentials, and `listen: "127.0.0.1:0"` (an automatically assigned port).
 At most 32 peers are allowed. `strategy`, `fanout`, `pps`, `rate_kib`, `port_min`,
-`port_max`, and a three-element `probes` array are optional per-peer settings.
+`port_max`, and a three-element `probes` array are optional per-peer settings. Only
+the lower bounds and the port range are hard requirements; a value above what a
+layer can honour is clamped and reported on stderr instead of failing the peer.
 
 ## Send windows
 

@@ -11,7 +11,6 @@ import hashlib
 import hmac
 import math
 import struct
-import sys
 import time
 from dataclasses import dataclass
 
@@ -139,12 +138,11 @@ class ReliableUDP(asyncio.DatagramProtocol):
 
     def connection_made(self, transport):
         self.transport = transport
-        if sys.platform != "win32" and isinstance(asyncio.get_running_loop(), asyncio.SelectorEventLoop):
-            try:
-                self._batch_socket = transport.get_extra_info("socket").dup()
-                self._batch_socket.setblocking(False)
-            except (AttributeError, NotImplementedError, OSError):
-                self._close_batch_socket()
+        try:
+            self._batch_socket = transport.get_extra_info("socket").dup()
+            self._batch_socket.setblocking(False)
+        except (AttributeError, NotImplementedError, OSError):
+            self._close_batch_socket()
         self.runner = asyncio.create_task(self._run())
 
     def _close_batch_socket(self):

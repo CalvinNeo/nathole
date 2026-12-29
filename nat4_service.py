@@ -22,6 +22,15 @@ import nat4_tunnel as tunnel
 MAX_PEERS = 32
 
 
+def clamp_option(key, value, high):
+    """Clamp one peer option to what the layer below can honour, and say so."""
+    if high is None or value <= high:
+        return value
+    print("[service] peer %s %d exceeds %d; using %d" % (key, value, high, high),
+          file=sys.stderr, flush=True)
+    return high
+
+
 def address(value, allow_zero=False):
     if not isinstance(value, str):
         raise ValueError("endpoints must be IPv4:port strings")
@@ -85,22 +94,24 @@ def load_config(filename):
         if strategy not in ("predict", "fanout"):
             raise ValueError("invalid peer strategy")
         options = {}
+        # Only the lower bounds and the port range are hard requirements. A value above
+        # what a layer can honour is clamped and reported instead of failing the peer.
         for key, default, low, high in (("fanout", 32, 1, 512), ("pps", 200, 1, 2000),
-                                        ("rate_kib", 512, 0, 10240),
-                                        ("port_min", 1024, 1, 65532), ("port_max", 65535, 4, 65535)):
+                                        ("rate_kib", 512, 0, None),
+                                        ("port_min", 1024, 1, 65535), ("port_max", 65535, 4, 65535)):
             item = peer.get(key, default)
-            if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:
+            if isinstance(item, bool) or not isinstance(item, int) or item < low:
                 raise ValueError("invalid peer %s" % key)
-            options[key] = item
+            options[key] = clamp_option(key, item, high)
         # Optional send-side transport tuning; absent keys keep the built-in limits.
-        for key, low, high in (("chunk", 1, 4096), ("window", 1, rudp.MAX_WINDOW), ("queue", 1, 65536),
-                                ("credit", 1, rudp.MAX_CREDIT)):
+        for key, low, high in (("chunk", 1, rudp.MAX_CHUNK), ("window", 1, rudp.MAX_WINDOW),
+                                ("queue", 1, None), ("credit", 1, rudp.MAX_CREDIT)):
             item = peer.get(key)
             if item is None:
                 continue
-            if isinstance(item, bool) or not isinstance(item, int) or not low <= item <= high:
+            if isinstance(item, bool) or not isinstance(item, int) or item < low:
                 raise ValueError("invalid peer %s" % key)
-            options[key] = item
+            options[key] = clamp_option(key, item, high)
         if options["port_max"] - options["port_min"] < 3:
             raise ValueError("peer port range is too small")
         argv = [role, "--events-json", "--server", server, "--room", room,
