@@ -146,11 +146,29 @@ class ServiceTests(unittest.TestCase):
         peer["window"] = 4096
         self.write([peer])
         options = service.load_config(self.config)[0]["connect"]
+        self.assertEqual(options[options.index("--window") + 1], "4096")
+        peer.update(window=65536, fanout=4096, pps=100000)
+        self.write([peer])
+        options = service.load_config(self.config)[0]["connect"]
         self.assertEqual(options[options.index("--window") + 1], str(service.rudp.MAX_WINDOW))
+        self.assertEqual(options[options.index("--fanout") + 1], str(n.PUNCH_SOCKET_BUDGET))
+        self.assertEqual(options[options.index("--pps") + 1], str(n.PUNCH_RATE_BUDGET))
         peer["window"] = 0
         self.write([peer])
         with self.assertRaisesRegex(ValueError, "invalid peer window"):
             service.load_config(self.config)
+
+    def test_payload_budget_is_optional_and_forwarded_as_a_positive_integer(self):
+        peer = self.peer("connect", "127.0.0.1:40000")
+        self.write([peer])
+        self.assertNotIn("--buffer-budget-mib", service.load_config(self.config)[0]["connect"])
+        self.write([dict(peer, buffer_budget_mib=256)])
+        options = service.load_config(self.config)[0]["connect"]
+        self.assertEqual(options[options.index("--buffer-budget-mib") + 1], "256")
+        for invalid in (0, -1, True, 1.5, "128"):
+            self.write([dict(peer, buffer_budget_mib=invalid)])
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "invalid peer buffer_budget_mib"):
+                service.load_config(self.config)
 
     def test_invalid_retry_configuration_is_rejected_before_spawn(self):
         for value in (False, -1, float("nan"), 1000):

@@ -31,13 +31,41 @@ bundle for each device. A client peer uses `role: "connect"`, `id: "client"`, it
 client credentials, and `listen: "127.0.0.1:0"` (an automatically assigned port).
 At most 32 peers are allowed. `strategy`, `fanout`, `pps`, `rate_kib`, `port_min`,
 `port_max`, and a three-element `probes` array are optional per-peer settings. Only
-the lower bounds and the port range are hard requirements; a value above what a
-layer can honour is clamped and reported on stderr instead of failing the peer.
+positive integers are valid for these numeric preferences, except `rate_kib: 0`
+disables pacing. The port range must fit IPv4 ports and span at least four ports.
+The daemon limits punching to 512 sockets and 2,000 initiated probes/s per worker;
+the round budget reserves three verification PINGs and can reduce fanout further.
+Neither setting limits file throughput. The service logs reductions on stderr.
+
+## Payload and queues
+
+`chunk` (`--chunk`) defaults to 1,200 DATA bytes. The IPv4/UDP payload limit,
+transport header and HMAC leave at most 65,422 DATA bytes. The optional lab
+gateway has a smaller envelope. The framing maximum is not a safe Internet
+packet size: allow 113 bytes of overhead on IPv4 without options. Large packets
+may fragment or be dropped. The worker does not discover the path MTU or retry
+with smaller packets. Use a larger size only if both peers and the path allow it.
+
+`queue` (`--queue`) is a local packet count for each send and receive queue.
+It defaults to 512, or the larger of 512 and the receive window when `window`
+is set explicitly, subject to the local budget.
+
+`buffer_budget_mib` (`--buffer-budget-mib`) is a positive integer, default 128.
+Each worker applies its own budget independently to each queue and window.
+For example, `--buffer-budget-mib 256` allows up to 256 MiB of payload per
+buffer. The worker first limits the chunk so a 256-packet compatibility window
+fits, then caps both default and explicit packet counts at the budget in bytes
+divided by the local receive chunk size, rounded down. This does not reserve
+memory or limit total process memory. Check `buffer_budget_mib` in worker stats;
+it is separate from `udp_rcvbuf` and is not exchanged in HELLO. The negotiated
+send size cannot exceed the peer's advertisement. A legacy peer may ignore an
+advertisement above its supported range. Receive allowances never fall below
+1,200 bytes, 256 packets and 1 MiB of credit for compatibility.
 
 ## Send windows
 
 The optional `window` setting (`--window` on a standalone worker) limits the
-adaptive send window to 1–1,024 packets, default 1,024. The authenticated HELLO
+adaptive send window to 1–65,535 packets, default 1,024. The authenticated HELLO
 exchange can lower this limit. A peer without an advertisement is assumed to
 accept 256 packets. This changes neither the packet format nor the immediate
 authenticated ACK for each accepted DATA packet.
@@ -72,7 +100,7 @@ Omit `credit` (`--credit` on a worker) to advertise two receive windows of
 payload rounded up to KiB, with a minimum of 1 MiB. `active_credit` follows
 twice the active send window with the same rounding and floor, capped at
 `credit`, the negotiated per-stream ceiling. A peer without a credit field
-keeps the 1 MiB fallback. A fixed `credit` of 1–16,777,216 bytes disables
+keeps the 1 MiB fallback. A fixed `credit` of 1–67,107,840 bytes disables
 automatic sizing but still respects the peer limit. The receive side always
 accepts at least the legacy 1 MiB.
 
@@ -81,6 +109,34 @@ one pool for the remainder of the negotiated ceiling. Shrinking the target
 never cancels in-flight bytes. CREDIT follows TCP drain, not UDP confirmation.
 Closing a stream frees its share. `stream_credit_pct` includes samples blocked
 by the active target or shared pool as well as exhausted negotiated credit.
+
+## Worker diagnostics
+
+Each `[transport] stats` report contains a worker-specific `sample_epoch`,
+increasing `sample_no` and elapsed `sample_ms`. Compare cumulative counters only
+within one epoch. Reports are normally about two seconds apart.
+
+- `tx_data_pps` excludes retries; `rx_data_pps` counts in-order delivery. The
+  corresponding `*_payload_bps` values are **bytes** per second and
+  `*_data_mean_bytes` is omitted when no DATA was sent or delivered. `tx_pps`
+  and `rx_pps` include control traffic and count sends and HMAC checks.
+- `cwnd_mean` and `cwnd_min` use the same roughly 50 ms samples as send states.
+  `loop_lag_peak_ms` measures excess sampling delay. `loop_stalls` counts
+  delays of at least 25 ms. `udp_rcvbuf` is the OS-reported receive buffer.
+- `ack_wait_peak_ms` measures original, unpaused send-to-confirmation time;
+  `slow_acks` counts waits reaching 75% of the original timeout.
+  `ack_send_peak_ms` measures local preparation after authentication and before
+  submitting the ACK. Peaks reset on each report; event counts are cumulative.
+- `backoffs` counts congestion reductions. `tail_timeouts` counts timeouts at
+  the last sent sequence with an empty queue. `sack_timeouts` counts timeouts
+  with a higher sequence selectively acknowledged. `timeout_bursts` and
+  `burst_packets` count runs of at least two adjacent sequences retried in one
+  timer pass and their packets. These categories can overlap.
+- `rx_open_gaps` and `rx_reordered` distinguish holes still open and late
+  arrivals inside the 1,024-packet replay window. `rx_missing / rx_settled`
+  measures packet numbers missing as they leave that window, including control
+  traffic. `duplicate_data` counts already received DATA sequences arriving
+  with fresh packet numbers. None of these counters proves physical path loss.
 
 ## Embedding in an application
 

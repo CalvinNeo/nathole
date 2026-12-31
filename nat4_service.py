@@ -96,7 +96,8 @@ def load_config(filename):
         options = {}
         # Only the lower bounds and the port range are hard requirements. A value above
         # what a layer can honour is clamped and reported instead of failing the peer.
-        for key, default, low, high in (("fanout", 32, 1, 512), ("pps", 200, 1, 2000),
+        for key, default, low, high in (("fanout", 32, 1, n.PUNCH_SOCKET_BUDGET),
+                                        ("pps", 200, 1, n.PUNCH_RATE_BUDGET),
                                         ("rate_kib", 512, 0, None),
                                         ("port_min", 1024, 1, 65535), ("port_max", 65535, 4, 65535)):
             item = peer.get(key, default)
@@ -105,7 +106,8 @@ def load_config(filename):
             options[key] = clamp_option(key, item, high)
         # Optional send-side transport tuning; absent keys keep the built-in limits.
         for key, low, high in (("chunk", 1, rudp.MAX_CHUNK), ("window", 1, rudp.MAX_WINDOW),
-                                ("queue", 1, None), ("credit", 1, rudp.MAX_CREDIT)):
+                                ("queue", 1, None), ("credit", 1, rudp.MAX_CREDIT),
+                                ("buffer_budget_mib", 1, None)):
             item = peer.get(key)
             if item is None:
                 continue

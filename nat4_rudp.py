@@ -10,6 +10,7 @@ import contextlib
 import hashlib
 import hmac
 import math
+import socket
 import struct
 import time
 from dataclasses import dataclass
@@ -22,17 +23,19 @@ DATA, ACK, HELLO, HELLO_ACK, PING, PONG = range(6)
 # Baseline values. A peer that does not advertise its limits is assumed to use them.
 CHUNK = 1200
 WINDOW = 256
+DEFAULT_WINDOW = 1024
 QUEUE = 512
 IO_BATCH = 8
 # The selective-ack mask is one 64-bit header field, so only the first SACK_SPAN
 # packets after the cumulative acknowledgement are reported individually.
 SACK_SPAN = min(WINDOW, 64)
 SACK_MASK = (1 << SACK_SPAN) - 1
+REPLAY_SPAN = 1024
+REPLAY_MASK = (1 << REPLAY_SPAN) - 1
 FAST_RETRY_THRESHOLD = 3
-# Largest values a peer may configure. 1370 payload bytes plus the 85-byte header
-# and HMAC and the 28-byte IP and UDP headers still fit a 1492-byte path MTU.
-MAX_CHUNK = 1370
-MAX_WINDOW = 1024
+MAX_CHUNK = 65535 - 20 - 8 - HEADER.size - 32
+MAX_WINDOW = (1 << 16) - 1
+DEFAULT_BUFFER_BUDGET_MIB = 128
 INITIAL_CWND = 4
 MIN_ADAPTIVE_WINDOW = 16
 DELIVERY_INTERVAL = 0.05
@@ -40,7 +43,7 @@ BASE_RTT_LIFETIME = 10.0
 # Per-stream credit of the multiplex layer above. It is advertised with the
 # transport limits so both peers agree before any stream opens.
 CREDIT_LIMIT = 1 << 20
-MAX_CREDIT = 16 << 20
+MAX_CREDIT = ((1 << 16) - 1) << 10
 # HELLO and HELLO_ACK carry the receive limits in the mask field behind this tag.
 HELLO_TAG = 0x4E34
 
@@ -62,23 +65,32 @@ class Pending:
 class ReliableUDP(asyncio.DatagramProtocol):
     def __init__(self, remote, session, own_id, other_id, secret, is_server,
                  gateway=None, rate=512 * 1024, keepalive=5.0, idle_timeout=30.0,
-                 send_hook=None, chunk=None, window=None, queue=None, credit=None):
+                 send_hook=None, chunk=None, window=None, queue=None, credit=None,
+                 buffer_budget_mib=DEFAULT_BUFFER_BUDGET_MIB):
         # rate == 0 disables the per-direction pacing cap; the congestion window still bounds it.
         if len(secret) != 32 or rate < 0 or keepalive <= 0 or idle_timeout <= keepalive:
             raise ValueError("invalid reliable transport options")
+        if type(buffer_budget_mib) is not int or buffer_budget_mib < 1:
+            raise ValueError("buffer_budget_mib must be a positive integer")
+        self.buffer_budget_mib = buffer_budget_mib
+        budget_bytes = buffer_budget_mib << 20
         # A configured value is a preference for sending. What this side accepts never
         # drops below the baseline, so a peer that does not negotiate keeps working;
         # a larger value also raises what this side accepts and advertises.
-        self.preferred_chunk = CHUNK if chunk is None else max(1, min(MAX_CHUNK, int(chunk)))
-        self.preferred_window = MAX_WINDOW if window is None else max(1, min(MAX_WINDOW, int(window)))
+        max_chunk = MAX_CHUNK if not gateway else n.GATEWAY_PAYLOAD - HEADER.size - 32
+        max_chunk = min(max_chunk, budget_bytes // WINDOW)
+        self.preferred_chunk = CHUNK if chunk is None else max(1, min(max_chunk, int(chunk)))
         self.rx_chunk = max(CHUNK, self.preferred_chunk)
+        capacity = budget_bytes // self.rx_chunk
+        requested_window = DEFAULT_WINDOW if window is None else max(1, int(window))
+        self.preferred_window = min(MAX_WINDOW, capacity, requested_window)
         self.rx_window = max(WINDOW, self.preferred_window)
         # Until the peer advertises its own limits, assume the baseline.
         self.peer_chunk, self.peer_window = CHUNK, WINDOW
         self.tx_chunk = min(self.preferred_chunk, self.peer_chunk)
         self.tx_window = min(self.preferred_window, self.peer_window)
         default_buffer = QUEUE if window is None else max(QUEUE, self.rx_window)
-        self.buffer = max(1, int(queue)) if queue is not None else default_buffer
+        self.buffer = min(capacity, default_buffer if queue is None else max(1, int(queue)))
         # The multiplex layer above follows the same pattern for its per-stream credit.
         self.auto_credit = credit is None
         self.preferred_credit = (window_credit(self.rx_window, self.rx_chunk) if self.auto_credit
@@ -114,6 +126,9 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.packet_no = 0
         self.rx_packet_high = -1
         self.rx_packet_bits = 0
+        self._unseen_packets = 0
+        self.rx_reordered = self.duplicate_data = 0
+        self.udp_rcvbuf = None
         self.active_window = min(WINDOW, self.tx_window)
         self.cwnd = min(float(INITIAL_CWND), self.active_window)
         self.ssthresh = float(self.tx_window)
@@ -132,12 +147,20 @@ class ReliableUDP(asyncio.DatagramProtocol):
         self.token_time = self.last_rx
         self.retransmissions = self.sent_bytes = self.received_bytes = 0
         self.fast_retransmissions = 0
+        self.backoffs = self.tail_timeouts = self.sack_timeouts = 0
+        self.timeout_bursts = self.burst_packets = 0
+        self.slow_acks = 0
+        self.ack_wait_peak = self.ack_send_peak = 0.0
         self.data_packets = 0
         self.hmac_checks = self.hmac_failures = 0
         self.rejected = 0
 
     def connection_made(self, transport):
         self.transport = transport
+        with contextlib.suppress(AttributeError, NotImplementedError, OSError):
+            size = transport.get_extra_info("socket").getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+            if type(size) is int and size > 0:
+                self.udp_rcvbuf = size
         try:
             self._batch_socket = transport.get_extra_info("socket").dup()
             self._batch_socket.setblocking(False)
@@ -239,13 +262,17 @@ class ReliableUDP(asyncio.DatagramProtocol):
         # A retransmission gets a new packet number but retains its data seq.
         if packet_no > self.rx_packet_high:
             shift = packet_no - self.rx_packet_high
-            self.rx_packet_bits = ((self.rx_packet_bits << min(shift, 1024)) | 1) & ((1 << 1024) - 1)
+            if shift > 1:
+                self._unseen_packets += shift - 1
+            self.rx_packet_bits = ((self.rx_packet_bits << min(shift, REPLAY_SPAN)) | 1) & REPLAY_MASK
             self.rx_packet_high = packet_no
             return True
         distance = self.rx_packet_high - packet_no
-        if distance >= 1024 or self.rx_packet_bits & (1 << distance):
+        if distance >= REPLAY_SPAN or self.rx_packet_bits & (1 << distance):
             return False
         self.rx_packet_bits |= 1 << distance
+        self._unseen_packets -= 1
+        self.rx_reordered += 1
         return True
 
     def datagram_received(self, packet, source):
@@ -313,7 +340,12 @@ class ReliableUDP(asyncio.DatagramProtocol):
                 self._rx_sack |= 1 << (seq - self.rx_next)
                 if seq == self.rx_next:
                     self._flush_received()
+            elif seq < self.rx_next or seq in self.reorder:
+                self.duplicate_data += 1
             self._send(ACK)
+            turnaround = self.last_tx - self.last_rx
+            if turnaround > self.ack_send_peak:
+                self.ack_send_peak = turnaround
         if (kind in (HELLO, HELLO_ACK) or was_paused != self.peer_paused
                 or (not self.peer_paused and (not self.tx_queue.empty() or self.last_rx >= self._next_retry
                                               or self.last_rx >= self._fast_retry_at))):
@@ -371,9 +403,16 @@ class ReliableUDP(asyncio.DatagramProtocol):
 
     def _acknowledge(self, seq, blocked):
         pending = self.pending.pop(seq, None)
-        if pending is None or pending.retries or blocked or pending.sent < self._last_backoff:
+        if pending is None or pending.retries or blocked:
             return
-        sample = max(0.001, self.last_rx - pending.sent)
+        sample = self.last_rx - pending.sent
+        if sample > self.ack_wait_peak:
+            self.ack_wait_peak = sample
+        if sample >= 0.75 * pending.timeout:
+            self.slow_acks += 1
+        if pending.sent < self._last_backoff:
+            return
+        sample = max(0.001, sample)
         if self.srtt is None:
             self.srtt, self.rttvar = sample, sample / 2
         else:
@@ -472,6 +511,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
             raise TimeoutError("UDP retransmission budget exhausted")
         if pending.sent >= self._last_backoff:
             self._last_backoff = now
+            self.backoffs += 1
             self.cwnd = min(self.active_window, max(2.0, self.cwnd / 2))
             self.ssthresh = self.cwnd
             self._reset_delivery()
@@ -479,6 +519,10 @@ class ReliableUDP(asyncio.DatagramProtocol):
         if fast:
             self.fast_retransmissions += 1
         else:
+            if seq == self.tx_next - 1 and self.tx_queue.empty():
+                self.tail_timeouts += 1
+            if self.peer_ack <= seq < self.peer_ack + SACK_SPAN and self._peer_sack >> (seq - self.peer_ack + 1):
+                self.sack_timeouts += 1
             pending.timeout = min(3.0, pending.timeout * 2)
         pending.sent = now
         self._send(DATA, seq, pending.data)
@@ -489,12 +533,20 @@ class ReliableUDP(asyncio.DatagramProtocol):
 
     def _retry_pending(self, now):
         next_retry = float("inf")
+        previous, run = -2, 0
         for seq, pending in list(self.pending.items()):
             deadline = pending.sent + pending.timeout
             if self.rate > 0 and self.tokens < len(pending.data):
                 deadline = max(deadline, now + (len(pending.data) - self.tokens) / self.rate)
             elif now >= deadline:
                 deadline = self._retransmit(seq, pending, now)
+                run = run + 1 if seq == previous + 1 else 1
+                previous = seq
+                if run == 2:
+                    self.timeout_bursts += 1
+                    self.burst_packets += 2
+                elif run > 2:
+                    self.burst_packets += 1
             next_retry = min(next_retry, deadline)
         return next_retry
 
@@ -548,7 +600,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
                 self.wakeup.clear()
                 now = time.monotonic()
                 if self.rate > 0:
-                    self.tokens = min(CHUNK * 8.0, self.tokens + (now - self.token_time) * self.rate)
+                    self.tokens = min(max(CHUNK * 8.0, self.tx_chunk), self.tokens + (now - self.token_time) * self.rate)
                     self.token_time = now
                 if now - self.last_rx > self.idle_timeout:
                     raise TimeoutError("direct UDP path lost (no authenticated packets); restart both tunnel peers")
@@ -590,6 +642,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
 
     def stats(self):
         """Current congestion, queue and counter state for periodic diagnostics."""
+        open_gaps = min(self.rx_packet_high + 1, REPLAY_SPAN) - bin(self.rx_packet_bits).count("1")
         return {
             "cwnd": round(self.cwnd, 2),
             "cwnd_bytes": int(self.cwnd) * self.tx_chunk,
@@ -613,6 +666,7 @@ class ReliableUDP(asyncio.DatagramProtocol):
             "rx_credit": self.rx_credit,
             "sack_span": SACK_SPAN,
             "queue": self.buffer,
+            "buffer_budget_mib": self.buffer_budget_mib,
             "rate": self.rate,
             "keepalive": self.keepalive,
             "idle_timeout": self.idle_timeout,
@@ -621,6 +675,18 @@ class ReliableUDP(asyncio.DatagramProtocol):
             "rto_ms": round(self.rto * 1000, 1),
             "retransmissions": self.retransmissions,
             "fast_retransmissions": self.fast_retransmissions,
+            "backoffs": self.backoffs,
+            "tail_timeouts": self.tail_timeouts,
+            "sack_timeouts": self.sack_timeouts,
+            "timeout_bursts": self.timeout_bursts,
+            "burst_packets": self.burst_packets,
+            "slow_acks": self.slow_acks,
+            "udp_rcvbuf": self.udp_rcvbuf,
+            "rx_missing": self._unseen_packets - open_gaps,
+            "rx_settled": max(0, self.rx_packet_high + 1 - REPLAY_SPAN),
+            "rx_open_gaps": open_gaps,
+            "rx_reordered": self.rx_reordered,
+            "duplicate_data": self.duplicate_data,
             "data_packets": self.data_packets,
             "sent_bytes": self.sent_bytes,
             "received_bytes": self.received_bytes,

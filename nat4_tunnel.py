@@ -33,6 +33,7 @@ MAX_STREAMS = 16
 # Interval of the periodic [transport] stats line that reports congestion state.
 STATS_INTERVAL = 2.0
 SAMPLE_INTERVAL = 0.05
+STALL_THRESHOLD = 0.025
 
 
 def find_openssl(explicit=None):
@@ -150,7 +151,7 @@ class TLSBridge:
 
             async def outbound():
                 while True:
-                    data = await raw_reader.read(32768)
+                    data = await raw_reader.read(max(32768, self.channel.tx_chunk))
                     if not data:
                         return
                     await self.channel.write(data)
@@ -482,15 +483,33 @@ class TunnelSampler:
     def __init__(self, channel):
         self.channel = channel
         self.started = time.monotonic()
+        self.last_sample = self.started
+        self.sample_epoch = secrets.randbits(48)
+        self.sample_no = 0
         self.cpu = time.process_time()
         self.sent = channel.packet_no
         self.checked = channel.hmac_checks
+        self.originals = channel.data_packets - channel.retransmissions
+        self.payload = channel.sent_bytes
+        self.received = channel.received_bytes
+        self.delivered = channel.rx_next
         self.states = dict.fromkeys(("empty", "paused", "window", "bdp", "cwnd", "rate", "ready"), 0)
         self.no_credit = 0
+        self.loop_stalls = 0
+        self.loop_lag_peak = self.cwnd_sum = 0.0
+        self.cwnd_min = float("inf")
 
     def sample(self, mux):
+        now = time.monotonic()
+        lag = now - self.last_sample - SAMPLE_INTERVAL
+        self.last_sample = now
         if not self.channel.ready.is_set():
             return
+        self.loop_lag_peak = max(self.loop_lag_peak, lag)
+        if lag >= STALL_THRESHOLD:
+            self.loop_stalls += 1
+        self.cwnd_sum += self.channel.cwnd
+        self.cwnd_min = min(self.cwnd_min, self.channel.cwnd)
         self.states[self.channel.send_state()] += 1
         if mux and any(not stream.tx_fin and not stream.available_credit for stream in mux.streams.values()):
             self.no_credit += 1
@@ -498,14 +517,40 @@ class TunnelSampler:
     def collect(self):
         now, cpu = time.monotonic(), time.process_time()
         elapsed = now - self.started
-        values = {}
+        self.sample_no += 1
+        values = {
+            "sample_epoch": self.sample_epoch,
+            "sample_no": self.sample_no,
+            "sample_ms": round(elapsed * 1000),
+            "loop_stalls": self.loop_stalls,
+            "loop_lag_peak_ms": round(self.loop_lag_peak * 1000, 2),
+            "ack_wait_peak_ms": round(self.channel.ack_wait_peak * 1000, 2),
+            "ack_send_peak_ms": round(self.channel.ack_send_peak * 1000, 2),
+        }
+        self.loop_lag_peak = self.channel.ack_wait_peak = self.channel.ack_send_peak = 0.0
+        originals = self.channel.data_packets - self.channel.retransmissions
         if elapsed > 0:
             values["worker_cpu_percent"] = round(100 * (cpu - self.cpu) / elapsed, 1)
             values["tx_pps"] = round((self.channel.packet_no - self.sent) / elapsed)
             values["rx_pps"] = round((self.channel.hmac_checks - self.checked) / elapsed)
+            packets = originals - self.originals
+            payload = self.channel.sent_bytes - self.payload
+            delivered = self.channel.rx_next - self.delivered
+            received = self.channel.received_bytes - self.received
+            values["tx_data_pps"] = round(packets / elapsed)
+            values["tx_payload_bps"] = round(payload / elapsed)
+            values["rx_data_pps"] = round(delivered / elapsed)
+            values["rx_payload_bps"] = round(received / elapsed)
+            if packets > 0:
+                values["tx_data_mean_bytes"] = round(payload / packets, 1)
+            if delivered > 0:
+                values["rx_data_mean_bytes"] = round(received / delivered, 1)
         samples = sum(self.states.values())
         if samples:
             values["send_samples"] = samples
+            values["cwnd_mean"] = round(self.cwnd_sum / samples, 2)
+            values["cwnd_min"] = round(self.cwnd_min, 2)
+            self.cwnd_sum, self.cwnd_min = 0.0, float("inf")
             for state, count in self.states.items():
                 values["send_" + state + "_pct"] = round(100 * count / samples, 1)
                 self.states[state] = 0
@@ -513,19 +558,21 @@ class TunnelSampler:
             self.no_credit = 0
         self.started, self.cpu = now, cpu
         self.sent, self.checked = self.channel.packet_no, self.channel.hmac_checks
+        self.originals = originals
+        self.payload, self.received = self.channel.sent_bytes, self.channel.received_bytes
+        self.delivered = self.channel.rx_next
         return values
 
 
 async def run_tunnel(endpoint, remote, session, own_id, other_id, is_server, secret, context,
                      target=None, listen=("127.0.0.1", 18080), on_ready=None, **transport_options):
-    for name, limit in (("chunk", rudp.MAX_CHUNK), ("window", rudp.MAX_WINDOW),
-                        ("credit", rudp.MAX_CREDIT)):
-        value = transport_options.get(name)
-        if value is not None and value > limit:
-            n.log("[tunnel] {} {} exceeds the protocol limit {}; using {}".format(name, value, limit, limit))
-            transport_options[name] = limit
     channel = await rudp.attach(endpoint, remote, session, own_id, other_id, secret, is_server,
                                 **transport_options)
+    for name, actual in (("window", channel.preferred_window), ("chunk", channel.preferred_chunk),
+                         ("credit", channel.preferred_credit), ("queue", channel.buffer)):
+        requested = transport_options.get(name)
+        if requested is not None and requested != actual:
+            n.log("[tunnel] {} {} exceeds framing or buffer capacity; using {}".format(name, requested, actual))
     bridge = TLSBridge(channel)
     sampler = TunnelSampler(channel)
     mux = None
@@ -608,9 +655,11 @@ def main(argv=None):
                                  "limit exchanged at HELLO can lower it" % (rudp.MAX_CHUNK, rudp.CHUNK))
         command.add_argument("--window", type=int, default=None,
                             help="maximum adaptive window in packets (1..%d, default %d); the peer "
-                                 "limit exchanged at HELLO can lower it" % (rudp.MAX_WINDOW, rudp.MAX_WINDOW))
+                                 "limit exchanged at HELLO can lower it" % (rudp.MAX_WINDOW, rudp.DEFAULT_WINDOW))
         command.add_argument("--queue", type=int, default=None,
                             help="send and receive buffer size in packets (default %d)" % rudp.QUEUE)
+        command.add_argument("--buffer-budget-mib", type=int, default=rudp.DEFAULT_BUFFER_BUDGET_MIB,
+                            help="local payload budget in MiB per queue or window (default %(default)s)")
         command.add_argument("--credit", type=int, default=None,
                             help="per-stream credit in bytes (1..%d, default: adapt to the window); "
                                  "the peer limit exchanged at HELLO can lower it" % rudp.MAX_CREDIT)
@@ -633,8 +682,8 @@ def main(argv=None):
             raise ValueError("--listen must be a loopback address, e.g. 127.0.0.1:18080")
         if args.rate_kib < 0:
             raise ValueError("--rate-kib must be at least 0 (0 disables the cap)")
-        for name, value in (("--chunk", args.chunk), ("--window", args.window),
-                            ("--queue", args.queue), ("--credit", args.credit)):
+        for name, value in (("--chunk", args.chunk), ("--window", args.window), ("--queue", args.queue),
+                            ("--credit", args.credit), ("--buffer-budget-mib", args.buffer_budget_mib)):
             if value is not None and value < 1:
                 raise ValueError("%s must be at least 1" % name)
         cfg = n.PeerConfig(n.address(args.server), args.room, args.id, args.strategy,
@@ -651,7 +700,7 @@ def main(argv=None):
             asyncio.run(run_tunnel(endpoint, remote, session, args.id, other, is_server,
                                    secret, context, target, listen, on_ready=ready, rate=args.rate_kib * 1024,
                                    chunk=args.chunk, window=args.window, queue=args.queue,
-                                   credit=args.credit))
+                                   credit=args.credit, buffer_budget_mib=args.buffer_budget_mib))
 
         def start_nat_report(observer, samples):
             def report():

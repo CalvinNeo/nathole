@@ -113,11 +113,41 @@ class DiagnosticsTests(unittest.IsolatedAsyncioTestCase):
             clock.process_time.side_effect = [1, 4, 4.5]
             sampler = t.TunnelSampler(channel)
             channel.packet_no, channel.hmac_checks = 400, 360
+            channel.data_packets, channel.retransmissions, channel.sent_bytes = 210, 10, 180000
+            channel.rx_next, channel.received_bytes = 120, 132000
             first = sampler.collect()
             channel.packet_no += 3
             second = sampler.collect()
         self.assertEqual((first["worker_cpu_percent"], first["tx_pps"], first["rx_pps"]), (75, 100, 90))
         self.assertEqual((second["worker_cpu_percent"], second["tx_pps"], second["rx_pps"]), (50, 3, 0))
+        self.assertEqual((first["tx_data_pps"], first["tx_data_mean_bytes"], first["tx_payload_bps"]), (50, 900, 45000))
+        self.assertEqual((first["rx_data_pps"], first["rx_data_mean_bytes"], first["rx_payload_bps"]), (30, 1100, 33000))
+        self.assertEqual((second["tx_data_pps"], second["rx_data_pps"]), (0, 0))
+        self.assertNotIn("tx_data_mean_bytes", second)
+        self.assertNotIn("rx_data_mean_bytes", second)
+
+    async def test_sampling_peaks_reset_but_epoch_and_stall_count_persist(self):
+        channel = r.ReliableUDP(("127.0.0.1", 1), "test", "nas", "client", b"k" * 32, True)
+        with patch.object(t, "time") as clock:
+            clock.monotonic.side_effect = [10, 10.5, 10.55, 10.65, 10.65, 10.70, 10.70]
+            clock.process_time.return_value = 1
+            sampler = t.TunnelSampler(channel)
+            sampler.sample(None)
+            channel.ready.set()
+            channel.cwnd = 8.0
+            sampler.sample(None)
+            channel.cwnd = 4.0
+            channel.ack_wait_peak, channel.ack_send_peak = 0.125, 0.00025
+            sampler.sample(None)
+            first = sampler.collect()
+            sampler.sample(None)
+            second = sampler.collect()
+        self.assertEqual(first["sample_epoch"], second["sample_epoch"])
+        self.assertEqual((first["sample_no"], second["sample_no"], first["sample_ms"], second["sample_ms"]), (1, 2, 650, 50))
+        self.assertEqual((first["loop_lag_peak_ms"], first["loop_stalls"], second["loop_stalls"]), (50, 1, 1))
+        self.assertEqual((first["cwnd_mean"], first["cwnd_min"], second["cwnd_mean"]), (6, 4, 4))
+        self.assertEqual((first["ack_wait_peak_ms"], first["ack_send_peak_ms"]), (125, 0.25))
+        self.assertEqual((second["ack_wait_peak_ms"], second["ack_send_peak_ms"], second["loop_lag_peak_ms"]), (0, 0, 0))
 
 
 class WindowControlTests(unittest.IsolatedAsyncioTestCase):
@@ -130,6 +160,82 @@ class WindowControlTests(unittest.IsolatedAsyncioTestCase):
         for seq in range(channel.peer_ack, end):
             channel._acknowledge(seq, False)
         channel.peer_ack = end
+
+    async def test_replay_window_separates_late_and_aged_out_packets_without_reaccepting_replays(self):
+        receiver = self.sender()
+        self.assertTrue(receiver._fresh(0))
+        self.assertTrue(receiver._fresh(3))
+        self.assertEqual(receiver.stats()["rx_open_gaps"], 2)
+        self.assertTrue(receiver._fresh(1))
+        self.assertFalse(receiver._fresh(1))
+        self.assertEqual((receiver.stats()["rx_reordered"], receiver.stats()["rx_missing"]), (1, 0))
+        for number in range(4, r.REPLAY_SPAN + 3):
+            self.assertTrue(receiver._fresh(number))
+        self.assertFalse(receiver._fresh(2))
+        stats = receiver.stats()
+        self.assertEqual((stats["rx_open_gaps"], stats["rx_missing"], stats["rx_settled"]), (0, 1, 3))
+        self.assertTrue(receiver._fresh(3 * r.REPLAY_SPAN + 2))
+        stats = receiver.stats()
+        self.assertEqual((stats["rx_open_gaps"], stats["rx_missing"]), (r.REPLAY_SPAN - 1, r.REPLAY_SPAN + 1))
+
+    async def test_socket_receive_buffer_is_optional_and_does_not_require_batch_support(self):
+        for supported in (False, True):
+            receiver = self.sender()
+            transport = Mock()
+            sock = transport.get_extra_info.return_value
+            sock.dup.side_effect = NotImplementedError
+            if supported:
+                sock.getsockopt.return_value = 123456
+            else:
+                sock.getsockopt.side_effect = OSError("not available")
+            receiver.connection_made(transport)
+            try:
+                self.assertIsNone(receiver._batch_socket)
+                self.assertEqual(receiver.stats()["udp_rcvbuf"], 123456 if supported else None)
+                sock.getsockopt.assert_called_once_with(socket.SOL_SOCKET, socket.SO_RCVBUF)
+            finally:
+                await receiver.close()
+
+    async def test_transport_preferences_follow_framing_and_per_buffer_budget(self):
+        small = self.sender(chunk=1, window=1, queue=1, credit=1)
+        self.assertEqual((small.tx_chunk, small.tx_window, small.buffer, small.active_credit), (1, 1, 1, 1))
+        self.assertEqual((small.rx_chunk, small.rx_window, small.rx_credit), (r.CHUNK, r.WINDOW, r.CREDIT_LIMIT))
+        large = self.sender(chunk=9000, window=4096, queue=1000000, credit=32 << 20)
+        large._learn_peer(large._advertisement())
+        self.assertEqual((large.tx_chunk, large.tx_window, large.tx_credit), (9000, 4096, 32 << 20))
+        self.assertEqual(large.stats()["buffer_budget_mib"], 128)
+        self.assertEqual(large.buffer, (128 << 20) // 9000)
+        largest = self.sender(chunk=999999, window=999999, credit=999999999)
+        self.assertEqual(largest.rx_chunk + r.HEADER.size + 32 + 28, 65535)
+        self.assertLessEqual(largest.rx_chunk * largest.rx_window, 128 << 20)
+        self.assertLessEqual(largest._advertisement().bit_length(), 64)
+        self.assertEqual(largest.rx_credit, 65535 * 1024)
+        simulated = self.sender(chunk=999999, gateway=("127.0.0.1", 2))
+        self.assertEqual(simulated.rx_chunk + r.HEADER.size + 32, n.GATEWAY_PAYLOAD)
+
+    async def test_small_budget_also_bounds_defaults_and_preserves_the_legacy_receive_window(self):
+        default = self.sender(buffer_budget_mib=1)
+        self.assertEqual((default.rx_chunk, default.rx_window, default.buffer), (1200, (1 << 20) // 1200, 512))
+        small = self.sender(buffer_budget_mib=1, chunk=r.MAX_CHUNK)
+        self.assertEqual((small.rx_chunk, small.rx_window, small.buffer), (4096, 256, 256))
+        self.assertEqual((small.tx_queue.maxsize, small.rx_queue.maxsize), (256, 256))
+        self.assertEqual(small.stats()["buffer_budget_mib"], 1)
+        small._learn_peer(self.sender(chunk=r.MAX_CHUNK)._advertisement())
+        self.assertEqual((small.tx_chunk, small.tx_window), (4096, 256))
+        for invalid in (0, -1, True, 1.5, "128", None):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(ValueError, "buffer_budget_mib"):
+                self.sender(buffer_budget_mib=invalid)
+
+    async def test_larger_budget_is_local_and_does_not_override_peer_or_wire_limits(self):
+        sender = self.sender(buffer_budget_mib=256, chunk=9000, queue=100000, window=50000)
+        capacity = (256 << 20) // 9000
+        self.assertEqual((sender.rx_window, sender.buffer), (capacity, capacity))
+        peer = self.sender(buffer_budget_mib=64, chunk=9000, queue=100, window=50000)
+        sender._learn_peer(peer._advertisement())
+        self.assertEqual(sender.tx_window, (64 << 20) // 9000)
+        self.assertEqual((sender.buffer, peer.buffer), (capacity, 100))
+        self.assertEqual(sender.stats()["buffer_budget_mib"], 256)
+        self.assertEqual(self.sender(buffer_budget_mib=512, window=100000).rx_window, r.MAX_WINDOW)
 
     async def test_receive_mask_rolls_high_offsets_into_view_without_scanning_reorder(self):
         class NoScan(dict):
@@ -156,6 +262,7 @@ class WindowControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(replies[-1], (3, high >> 2))
         self.assertEqual(await receiver.read(), b"two")
         self.assertEqual(len(receiver.reorder), 2)
+        self.assertEqual(receiver.stats()["duplicate_data"], 1)
         self.assertEqual(receiver._rx_sack.bit_length(), receiver.rx_window - receiver.rx_next)
 
     async def flight(self, size=4, rate=0):
@@ -167,6 +274,41 @@ class WindowControlTests(unittest.IsolatedAsyncioTestCase):
         sender._send_data(1.0)
         sender.last_rx = 1.03125
         return sender
+
+    async def test_timeout_patterns_are_overlapping_evidence_not_a_loss_count(self):
+        sender = await self.flight(6)
+        sender._process_ack(0, 1 << 2)
+        sender._send_data(1.31)
+        stats = sender.stats()
+        self.assertEqual((stats["retransmissions"], stats["fast_retransmissions"], stats["backoffs"]), (5, 0, 1))
+        self.assertEqual((stats["tail_timeouts"], stats["sack_timeouts"]), (1, 2))
+        self.assertEqual((stats["timeout_bursts"], stats["burst_packets"]), (2, 5))
+        sender = await self.flight(1)
+        await sender.write(b"queued")
+        sender._send_data(1.31)
+        self.assertEqual((sender.tail_timeouts, sender.timeout_bursts), (0, 0))
+
+    async def test_slow_ack_only_counts_original_unblocked_confirmations(self):
+        sender = await self.flight(4)
+        sender.last_rx = 1.25
+        sender._process_ack(1, 0)
+        sender.last_rx = 1.28
+        sender._acknowledge(1, True)
+        sender.pending[2].retries = 1
+        sender._acknowledge(2, False)
+        self.assertEqual((sender.ack_wait_peak, sender.slow_acks), (0.25, 1))
+
+    async def test_authenticated_ack_preparation_uses_existing_packet_timestamps(self):
+        receiver = self.sender()
+        receiver.transport = Mock()
+        sender = r.ReliableUDP(receiver.remote, "test", "client", "nas", b"k" * 32, False)
+        sender.transport = Mock()
+        sender.transport.sendto = receiver._receive_packet
+        with patch.object(r, "time") as clock:
+            clock.monotonic.side_effect = [1, 1.25, 1.28125]
+            sender._send(r.DATA, 0, b"data")
+        self.assertEqual(receiver.ack_send_peak, 0.03125)
+        self.assertEqual(r.HEADER.unpack_from(receiver.transport.sendto.call_args.args[0])[1], r.ACK)
 
     async def test_fast_retry_counts_unique_sent_packets_once_then_falls_back_to_timeout(self):
         sender = await self.flight()
@@ -243,11 +385,11 @@ class WindowControlTests(unittest.IsolatedAsyncioTestCase):
     async def test_auto_credit_negotiates_in_kib_without_raising_legacy_or_fixed_limits(self):
         sender = self.sender()
         peer = self.sender()
-        ceiling = 2 * r.MAX_WINDOW * r.CHUNK
+        ceiling = 2 * r.DEFAULT_WINDOW * r.CHUNK
         self.assertEqual(sender.rx_credit, ceiling)
         self.assertEqual(sender.tx_credit, r.CREDIT_LIMIT)
         sender._learn_peer(peer._advertisement() & ((1 << 48) - 1))
-        self.assertEqual((sender.tx_window, sender.tx_credit), (r.MAX_WINDOW, r.CREDIT_LIMIT))
+        self.assertEqual((sender.tx_window, sender.tx_credit), (r.DEFAULT_WINDOW, r.CREDIT_LIMIT))
         sender._learn_peer(peer._advertisement())
         self.assertEqual((sender.tx_credit, sender.active_credit), (ceiling, r.CREDIT_LIMIT))
         sender._set_active_window(513)
@@ -257,7 +399,7 @@ class WindowControlTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sender.stats()["active_credit"], ceiling)
         sender.ready.set()
         sender._learn_peer(self.sender(window=256)._advertisement())
-        self.assertEqual((sender.tx_window, sender.tx_credit), (r.MAX_WINDOW, ceiling))
+        self.assertEqual((sender.tx_window, sender.tx_credit), (r.DEFAULT_WINDOW, ceiling))
         for fixed in (65536, r.CREDIT_LIMIT, r.MAX_CREDIT):
             sender = self.sender(credit=fixed)
             sender._learn_peer(peer._advertisement())
@@ -282,8 +424,8 @@ class WindowControlTests(unittest.IsolatedAsyncioTestCase):
         sender._learn_peer(0)
         self.assertEqual((sender.tx_window, sender.active_window), (r.WINDOW, r.WINDOW))
         sender._learn_peer(sender._advertisement())
-        self.assertEqual((sender.tx_window, sender.active_window), (r.MAX_WINDOW, r.WINDOW))
-        self.assertEqual(sender.ssthresh, r.MAX_WINDOW)
+        self.assertEqual((sender.tx_window, sender.active_window), (r.DEFAULT_WINDOW, r.WINDOW))
+        self.assertEqual(sender.ssthresh, r.DEFAULT_WINDOW)
         sender.cwnd = float(r.WINDOW)
         await sender.write(b"x" * (2 * r.WINDOW * r.CHUNK))
         sender._send_data(0.0)
@@ -773,7 +915,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         # Each side sends only what the other accepts, and accepts what it advertised.
         self.assertEqual((a.tx_chunk, a.tx_window), (1200, 256))
         self.assertEqual((b.tx_chunk, b.tx_window), (1000, 64))
-        self.assertEqual((a.rx_chunk, a.rx_window), (r.MAX_CHUNK, 512))
+        self.assertEqual((a.rx_chunk, a.rx_window), (1400, 512))
         self.assertEqual((b.rx_chunk, b.rx_window), (1200, 256))
         # The per-stream credit follows the same rule in each direction.
         self.assertEqual((a.tx_credit, a.rx_credit), (r.CREDIT_LIMIT, 4 << 20))

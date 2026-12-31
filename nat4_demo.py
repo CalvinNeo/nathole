@@ -23,6 +23,9 @@ from typing import Dict, List, Optional, Tuple
 Address = Tuple[str, int]
 MASK64 = (1 << 64) - 1
 REQUIRED_PONGS = 3
+GATEWAY_PAYLOAD = 1500
+PUNCH_SOCKET_BUDGET = 512
+PUNCH_RATE_BUDGET = 2000
 CASES = ("predict", "random-small", "random-full", "predict-on-random")
 _print_lock = threading.Lock()
 
@@ -161,7 +164,7 @@ def unpack(data, prefix):
     try:
         header, body = data.split(b"\n", 1)
         kind, dest = header.decode("ascii").split(" ", 1)
-        if kind == prefix and len(body) <= 1500:
+        if kind == prefix and len(body) <= GATEWAY_PAYLOAD:
             return address(dest), body
     except (ValueError, UnicodeError):
         pass
@@ -716,8 +719,8 @@ def punch(cfg, endpoints, target, session, other, r, duration):
 
 def run_peer(cfg, on_connected=None, on_probes=None, *, on_samples=None):
     if (not valid_label(cfg.room) or not valid_label(cfg.id) or len(cfg.id) > 32
-            or cfg.strategy not in ("predict", "fanout") or not 1 <= cfg.fanout <= 512
-            or not 1 <= cfg.pps <= 2000 or not 1 <= cfg.port_low <= cfg.port_high - 3
+            or cfg.strategy not in ("predict", "fanout") or not 1 <= cfg.fanout <= PUNCH_SOCKET_BUDGET
+            or not 1 <= cfg.pps <= PUNCH_RATE_BUDGET or not 1 <= cfg.port_low <= cfg.port_high - 3
             or cfg.port_high > 65535):
         raise ValueError("invalid peer options")
     with Control(socket.create_connection(cfg.server, timeout=5)) as control, ExitStack() as live_round:
